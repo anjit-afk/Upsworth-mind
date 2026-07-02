@@ -15,13 +15,13 @@ import { getFirestore } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 
 const firebaseConfig = {
-  apiKey: "AIzaSyBlMMgjw31XpBYbEZcq-mNRC75tHtybYW8",
-  authDomain: "clear-mind-7d853.firebaseapp.com",
-  projectId: "clear-mind-7d853",
-  storageBucket: "clear-mind-7d853.firebasestorage.app",
-  messagingSenderId: "311536235445",
-  appId: "1:311536235445:web:9f0ed081d86ef4dd185ffc",
-  measurementId: "G-EDGW6BGEXD"
+  apiKey: "AIzaSyC_pTEn8moMAcanvPcWxnrBkJ_1dNv9whQ",
+  authDomain: "upsworth-mind.firebaseapp.com",
+  projectId: "upsworth-mind",
+  storageBucket: "upsworth-mind.firebasestorage.app",
+  messagingSenderId: "402476144317",
+  appId: "1:402476144317:web:4c5c76f27439a2adfa89d4",
+  measurementId: "G-L7CJFSDWB0"
 };
 
 // Check if Firebase is configured (not using placeholder values)
