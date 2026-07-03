@@ -5812,7 +5812,7 @@ export default function WorkflowApp() {
         {/* --- Main Workspace Canvas Area --- */}
         <main
           ref={workspaceRef}
-          className={`${showClonePanel ? 'flex-1 min-w-0' : 'flex-1'} relative overflow-hidden ${isPreviewMode ? 'bg-[#282828]' : 'bg-[#012e38]'} touch-none text-slate-800 transition-all duration-300 ${isPreviewMode ? 'ring-2 ring-inset ring-amber-400/50' : ''}`}
+          className={`${showClonePanel ? 'flex-1 min-w-0' : 'flex-1'} relative overflow-hidden ${isPreviewMode ? 'bg-[#282828]' : 'bg-[#1e2e1f]'} touch-none text-slate-800 transition-all duration-300 ${isPreviewMode ? 'ring-2 ring-inset ring-amber-400/50' : ''}`}
           onPointerDown={handlePointerDownMain}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
