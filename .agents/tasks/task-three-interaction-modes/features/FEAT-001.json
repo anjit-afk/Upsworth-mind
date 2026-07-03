@@ -2,7 +2,7 @@
   "id": "FEAT-001",
   "type": "feat",
   "description": "Implement the three-mode interaction system with two independent state variables (editingState and isPreviewActive), update the M key to toggle between Full Edit and Arrange modes, add a dedicated Preview mode toggle, update canvas background color for Preview mode, and ensure all existing interaction guards correctly respect the new mode architecture.",
-  "status": "in_progress",
+  "status": "completed",
   "steps": [
     "Step 1 - Replace the existing appMode state in src/App.jsx (line ~558). Remove `const [appMode, setAppMode] = useState('edit')` and its derived booleans. Replace with two independent states: `const [editingState, setEditingState] = useState('fullEdit')` (values: 'fullEdit' | 'arrange') and `const [isPreviewActive, setIsPreviewActive] = useState(false)`. Create derived convenience booleans: `const isPreviewMode = isPreviewActive`, `const isArrangeMode = editingState === 'arrange'`, `const isFullEditMode = editingState === 'fullEdit'`, `const editMode = isFullEditMode && !isPreviewActive` (this preserves existing behavior - editMode guards inline text editing and should be false in both Arrange and Preview).",
     "Step 2 - Update the toggleAppMode function (line ~1498). Rename to togglePreviewMode. When entering Preview: clear editing states, cancel saves (existing logic). When exiting Preview: restore to the previous editingState (which is already preserved since it's a separate state). Also create a new function toggleEditingState that toggles editingState between 'fullEdit' and 'arrange'. When switching to arrange, also clear editingTextNode (exit any in-progress text editing).",
@@ -36,5 +36,5 @@
     "Run `npm run build` in /projects/sandbox/Upsworth-mind and confirm it succeeds without errors"
   ],
   "blocked_reason": null,
-  "findings": ""
+  "findings": "Build passes cleanly. No test framework exists so verification is build-only. The M key handler uses a functional updater pattern (setIsPreviewActive with nested setEditingState) to avoid stale closure issues with the empty dependency array useEffect. All existing isPreviewMode guards in the codebase are preserved since the variable name is the same. The toggleEditingState useCallback is kept as a standalone function for toolbar button onClick usage."
 }
