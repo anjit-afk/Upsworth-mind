@@ -1,0 +1,19 @@
+{
+  "project_type": "React SPA mind-map/canvas application",
+  "language": "JavaScript (JSX)",
+  "build_system": "Vite with React plugin, Tailwind CSS for styling",
+  "test_framework": "None - no test infrastructure exists in this project",
+  "build_command": "npm run build",
+  "test_command": "npm run build (no tests exist, build validation only)",
+  "verification_instructions": "Run npm run build successfully. Check the dist/ output is generated.",
+  "snapshot_or_generated_files": null,
+  "setup_instructions": "npm install",
+  "environment_constraints": "No test framework. Verification is build-only. No Docker daemon available.",
+  "contribution_requirements": "No CONTRIBUTING.md exists. Follow existing code patterns in App.jsx.",
+  "key_patterns": "Single-file architecture: App.jsx is 7326 lines containing all state, handlers, and rendering. State uses React useState hooks. Mode system uses appMode state ('edit'|'preview') with derived booleans isPreviewMode and editMode. Keyboard shortcuts are registered via useEffect with window.addEventListener('keydown', ...). Canvas background uses Tailwind bg-[#color] classes. Card inline text editing is guarded by editMode variable. Preview mode blocks interactions by checking isPreviewMode at the start of handler functions. CardEditorPanel.jsx receives isPreviewMode prop to disable editing in its own UI.",
+  "relevant_files": [
+    "src/App.jsx",
+    "src/CardEditorPanel.jsx"
+  ],
+  "directory_structure": "Root: Vite config, package.json, index.html. src/: App.jsx (main logic), CardEditorPanel.jsx (card editor side panel), MiniMap.jsx, PinPanel.jsx, ReminderPanel.jsx, FullTaskManager.jsx, MarkdownRenderer.jsx, persistenceService.js, firebase.js, imageStorageService.js, workspaceValidator.js, taskConstants.js, index.css, main.jsx"
+}
