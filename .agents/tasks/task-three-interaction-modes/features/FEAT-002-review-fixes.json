@@ -1,0 +1,25 @@
+{
+  "id": "FEAT-002-review-fixes",
+  "type": "fix",
+  "description": "Address 4 issues identified in the 2025-07-03-review-v1.md code review: fix togglePreviewMode hydration race, eliminate M key logic duplication, fix canvas background when showClonePanel is true, and guard pin double-click in Preview mode.",
+  "status": "completed",
+  "steps": [
+    "Fix togglePreviewMode hydration race by capturing wasInPreview before state updater runs",
+    "Add toggleEditingStateRef and sync it after toggleEditingState definition",
+    "Replace M key inline logic with a call to toggleEditingStateRef.current()",
+    "Remove showClonePanel branch from canvas background color ternary so isPreviewMode is always respected",
+    "Add if (isPreviewMode) return guard to pin onDoubleClick handler"
+  ],
+  "acceptance_criteria": [
+    "npm run build succeeds without errors",
+    "togglePreviewMode uses a local variable to determine hydration direction instead of reading stale isPreviewActive",
+    "M key handler delegates to toggleEditingState via ref instead of duplicating logic",
+    "Canvas background shows #282828 in Preview mode regardless of showClonePanel state",
+    "Pin double-click does nothing in Preview mode"
+  ],
+  "verification": [
+    "Run npm run build and confirm it succeeds"
+  ],
+  "blocked_reason": null,
+  "findings": "All 4 review issues fixed in a single commit. Build passes cleanly."
+}

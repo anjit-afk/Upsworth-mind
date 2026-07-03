@@ -445,6 +445,7 @@ export default function WorkflowApp() {
   const fullBackupInputRef = useRef(null);
   const partialImportInputRef = useRef(null);
   const animTimerRef = useRef(null);
+  const toggleEditingStateRef = useRef(null);
 
   // --- Stable debounced saver instances (created once, reused across re-renders) ---
   const debouncedWorkspaceSaverRef = useRef(createDebouncedSaver(300));
@@ -554,10 +555,16 @@ export default function WorkflowApp() {
   const [storedPassword, setStoredPassword] = useState('');
   const [isAuthenticated, setIsAuthenticated] = useState(false);
 
-  // --- App Mode (Edit / Preview) ---
-  const [appMode, setAppMode] = useState('edit'); // 'edit' | 'preview'
-  const isPreviewMode = appMode === 'preview';
-  const editMode = appMode === 'edit'; // backward-compat alias for inline text editing checks
+  // --- App Mode (Three-Mode Interaction System) ---
+  // Two independent states: editingState controls Full Edit vs Arrange,
+  // isPreviewActive is an overlay that blocks all modifications.
+  const [editingState, setEditingState] = useState('fullEdit'); // 'fullEdit' | 'arrange'
+  const [isPreviewActive, setIsPreviewActive] = useState(false);
+  // Derived convenience booleans
+  const isPreviewMode = isPreviewActive;
+  const isArrangeMode = editingState === 'arrange';
+  const isFullEditMode = editingState === 'fullEdit';
+  const editMode = isFullEditMode && !isPreviewActive; // guards inline card text editing
   const [passwordInput, setPasswordInput] = useState('');
   const [passwordError, setPasswordError] = useState('');
   const [showGatePassword, setShowGatePassword] = useState(false);
@@ -1495,10 +1502,13 @@ export default function WorkflowApp() {
     toastTimerRef.current = setTimeout(() => setToastMessage(''), 2000);
   }, []);
 
-  // --- Toggle App Mode (Edit <-> Preview) ---
-  const toggleAppMode = useCallback(async () => {
-    setAppMode(prev => {
-      if (prev === 'edit') {
+  // --- Toggle Preview Mode (on/off overlay) ---
+  const togglePreviewMode = useCallback(async () => {
+    // Capture the transition direction before the state update
+    const wasInPreview = isPreviewActive;
+
+    setIsPreviewActive(prev => {
+      if (!prev) {
         // Switching to Preview: cancel in-progress editing, clear drag states, close menus
         setEditingTextNode(null);
         setDraggingNode(null);
@@ -1519,15 +1529,15 @@ export default function WorkflowApp() {
         debouncedWorkspaceSaverRef.current.cancel();
         debouncedTaskSaverRef.current.cancel();
         debouncedMetaSaverRef.current.cancel();
-        return 'preview';
+        return true;
       } else {
-        return 'edit';
+        return false;
       }
     });
 
-    // If switching from preview to edit, hydrate data from storage/server
-    // This runs outside the state updater to avoid side effects inside a reducer
-    if (appMode === 'preview') {
+    // If switching from preview back to editing, hydrate data from storage/server
+    // Use the captured value (wasInPreview) to correctly determine exit direction
+    if (wasInPreview) {
       try {
         if (activeProjectId) {
           const hydrated = await hydrateProject(activeProjectId);
@@ -1553,7 +1563,22 @@ export default function WorkflowApp() {
         console.error('Failed to hydrate project on mode switch:', err);
       }
     }
-  }, [activeProjectId, workspaces, appMode]);
+  }, [activeProjectId, workspaces, isPreviewActive]);
+
+  // --- Toggle Editing State (Full Edit <-> Arrange) ---
+  const toggleEditingState = useCallback(() => {
+    if (isPreviewActive) return; // Cannot toggle editing state while in Preview
+    setEditingState(prev => {
+      if (prev === 'fullEdit') {
+        // Entering Arrange: clear any in-progress text editing
+        setEditingTextNode(null);
+        return 'arrange';
+      } else {
+        return 'fullEdit';
+      }
+    });
+  }, [isPreviewActive]);
+  toggleEditingStateRef.current = toggleEditingState;
 
   // --- Copy/Cut/Paste Node Functions ---
   const copyNode = useCallback((nodeId) => {
@@ -2095,14 +2120,17 @@ export default function WorkflowApp() {
     return () => window.removeEventListener('keydown', handleTimerKey);
   }, []);
 
-  // --- M key toggles app mode (Edit / Preview) ---
+  // --- M key toggles editing state (Full Edit / Arrange) ---
   useEffect(() => {
     const handleEditModeKey = (e) => {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT' || e.target.isContentEditable) return;
       if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
       if (e.key === 'm' || e.key === 'M') {
         e.preventDefault();
-        toggleAppMode();
+        // Call the shared toggleEditingState via ref to avoid duplicating logic
+        if (toggleEditingStateRef.current) {
+          toggleEditingStateRef.current();
+        }
       }
     };
     window.addEventListener('keydown', handleEditModeKey);
@@ -5509,18 +5537,35 @@ export default function WorkflowApp() {
 
           <div className="w-px h-5 sm:h-6 bg-slate-200 mx-0.5 sm:mx-1"></div>
 
-          {/* App Mode Toggle (Edit / Preview) */}
+          {/* App Mode Toggle - Three states: Full Edit / Arrange / Preview */}
           <button
-            onClick={toggleAppMode}
+            onClick={toggleEditingState}
+            className={`flex items-center gap-1 px-1.5 sm:px-2.5 py-1 rounded-lg text-xs font-bold transition-all border ${
+              isPreviewMode
+                ? 'bg-amber-50 border-amber-300 text-amber-700 cursor-not-allowed opacity-60'
+                : isArrangeMode
+                  ? 'bg-cyan-50 border-cyan-300 text-cyan-700 hover:bg-cyan-100'
+                  : 'bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100'
+            }`}
+            title={isPreviewMode ? 'Exit Preview to toggle (M)' : (isArrangeMode ? 'Switch to Full Edit (M)' : 'Switch to Arrange (M)')}
+            disabled={isPreviewMode}
+          >
+            {isArrangeMode ? <MousePointer className="w-3.5 h-3.5" /> : <Pencil className="w-3.5 h-3.5" />}
+            <span className="hidden sm:inline">{isArrangeMode ? 'Arrange' : 'Full Edit'}</span>
+          </button>
+
+          {/* Preview Mode Toggle */}
+          <button
+            onClick={togglePreviewMode}
             className={`flex items-center gap-1 px-1.5 sm:px-2.5 py-1 rounded-lg text-xs font-bold transition-all border ${
               isPreviewMode
                 ? 'bg-amber-50 border-amber-300 text-amber-700 hover:bg-amber-100'
-                : 'bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100'
+                : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
             }`}
-            title={isPreviewMode ? 'Switch to Edit Mode (M)' : 'Switch to Preview Mode (M)'}
+            title={isPreviewMode ? 'Exit Preview Mode' : 'Enter Preview Mode'}
           >
-            {isPreviewMode ? <Eye className="w-3.5 h-3.5" /> : <Pencil className="w-3.5 h-3.5" />}
-            <span className="hidden sm:inline">{isPreviewMode ? 'Preview' : 'Edit'}</span>
+            <Eye className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">{isPreviewMode ? 'Preview' : 'Preview'}</span>
           </button>
 
           <div className="w-px h-5 sm:h-6 bg-slate-200 mx-0.5 sm:mx-1"></div>
@@ -5767,7 +5812,7 @@ export default function WorkflowApp() {
         {/* --- Main Workspace Canvas Area --- */}
         <main
           ref={workspaceRef}
-          className={`${showClonePanel ? 'flex-1 min-w-0' : 'flex-1'} relative overflow-hidden ${showClonePanel ? 'bg-[#1a1a2e]' : 'bg-[#1e1e2e]'} touch-none text-slate-800 transition-all duration-300 ${isPreviewMode ? 'ring-2 ring-inset ring-amber-400/50' : ''}`}
+          className={`${showClonePanel ? 'flex-1 min-w-0' : 'flex-1'} relative overflow-hidden ${isPreviewMode ? 'bg-[#282828]' : 'bg-[#1e2e1f]'} touch-none text-slate-800 transition-all duration-300 ${isPreviewMode ? 'ring-2 ring-inset ring-amber-400/50' : ''}`}
           onPointerDown={handlePointerDownMain}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
@@ -5788,6 +5833,20 @@ export default function WorkflowApp() {
             backgroundPosition: `${transform.x}px ${transform.y}px`,
             transition: isAnimatingTransform ? 'background-size 250ms ease-out, background-position 250ms ease-out' : 'none'
           }} />
+
+          {/* Floating Mode Indicator Badge */}
+          <div className="absolute bottom-4 left-4 z-[100] pointer-events-none">
+            <div className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold shadow-lg border backdrop-blur-sm transition-all duration-200 ${
+              isPreviewMode
+                ? 'bg-amber-900/80 border-amber-500/50 text-amber-200'
+                : isArrangeMode
+                  ? 'bg-cyan-900/80 border-cyan-500/50 text-cyan-200'
+                  : 'bg-indigo-900/80 border-indigo-500/50 text-indigo-200'
+            }`}>
+              {isPreviewMode ? <Eye className="w-3.5 h-3.5" /> : isArrangeMode ? <MousePointer className="w-3.5 h-3.5" /> : <Pencil className="w-3.5 h-3.5" />}
+              <span>{isPreviewMode ? 'Preview' : isArrangeMode ? 'Arrange' : 'Full Edit'}</span>
+            </div>
+          </div>
 
           {/* Canvas View Transform Layer */}
           <div 
@@ -6344,6 +6403,7 @@ export default function WorkflowApp() {
                 }}
                 onDoubleClick={(e) => {
                   e.stopPropagation();
+                  if (isPreviewMode) return;
                   if (pinDraggedRef.current) { pinDraggedRef.current = false; return; }
                   setEditingPinOnCanvas(editingPinOnCanvas === pin.id ? null : pin.id);
                   setSelectedPinId(pin.id);
@@ -6482,11 +6542,20 @@ export default function WorkflowApp() {
             {/* Single vertical button column */}
             <div className="flex flex-col items-center bg-white rounded-lg shadow-lg border border-slate-200 p-1 gap-0.5">
               <button
-                onClick={toggleAppMode}
-                className={`p-1.5 sm:p-2 rounded-md transition-colors ${editMode ? 'bg-indigo-50 text-indigo-600' : 'bg-amber-50 text-amber-600'}`}
-                title={isPreviewMode ? 'Switch to Edit Mode (M)' : 'Switch to Preview Mode (M)'}
+                onClick={toggleEditingState}
+                className={`p-1.5 sm:p-2 rounded-md transition-colors ${isPreviewMode ? 'bg-amber-50 text-amber-600 cursor-not-allowed opacity-60' : (isArrangeMode ? 'bg-cyan-50 text-cyan-600' : 'bg-indigo-50 text-indigo-600')}`}
+                title={isPreviewMode ? 'Exit Preview to toggle (M)' : (isArrangeMode ? 'Switch to Full Edit (M)' : 'Switch to Arrange (M)')}
+                disabled={isPreviewMode}
               >
-                {editMode ? <Pencil className="w-4 h-4 sm:w-5 sm:h-5" /> : <Eye className="w-4 h-4 sm:w-5 sm:h-5" />}
+                {isArrangeMode ? <MousePointer className="w-4 h-4 sm:w-5 sm:h-5" /> : <Pencil className="w-4 h-4 sm:w-5 sm:h-5" />}
+              </button>
+              <div className="h-px w-5 bg-slate-200 my-0.5" />
+              <button
+                onClick={togglePreviewMode}
+                className={`p-1.5 sm:p-2 rounded-md transition-colors ${isPreviewMode ? 'bg-amber-50 text-amber-600' : 'text-slate-600 hover:bg-slate-100'}`}
+                title={isPreviewMode ? 'Exit Preview Mode' : 'Enter Preview Mode'}
+              >
+                <Eye className="w-4 h-4 sm:w-5 sm:h-5" />
               </button>
               <div className="h-px w-5 bg-slate-200 my-0.5" />
               <button
@@ -6972,6 +7041,7 @@ export default function WorkflowApp() {
             onSnapshot={() => takeSnapshot()}
             onClose={() => setShowCardEditorPanel(false)}
             isPreviewMode={isPreviewMode}
+            isArrangeMode={isArrangeMode}
           />
         )}
 

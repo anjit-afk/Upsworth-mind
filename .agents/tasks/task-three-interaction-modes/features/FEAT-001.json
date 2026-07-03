@@ -1,0 +1,40 @@
+{
+  "id": "FEAT-001",
+  "type": "feat",
+  "description": "Implement the three-mode interaction system with two independent state variables (editingState and isPreviewActive), update the M key to toggle between Full Edit and Arrange modes, add a dedicated Preview mode toggle, update canvas background color for Preview mode, and ensure all existing interaction guards correctly respect the new mode architecture.",
+  "status": "completed",
+  "steps": [
+    "Step 1 - Replace the existing appMode state in src/App.jsx (line ~558). Remove `const [appMode, setAppMode] = useState('edit')` and its derived booleans. Replace with two independent states: `const [editingState, setEditingState] = useState('fullEdit')` (values: 'fullEdit' | 'arrange') and `const [isPreviewActive, setIsPreviewActive] = useState(false)`. Create derived convenience booleans: `const isPreviewMode = isPreviewActive`, `const isArrangeMode = editingState === 'arrange'`, `const isFullEditMode = editingState === 'fullEdit'`, `const editMode = isFullEditMode && !isPreviewActive` (this preserves existing behavior - editMode guards inline text editing and should be false in both Arrange and Preview).",
+    "Step 2 - Update the toggleAppMode function (line ~1498). Rename to togglePreviewMode. When entering Preview: clear editing states, cancel saves (existing logic). When exiting Preview: restore to the previous editingState (which is already preserved since it's a separate state). Also create a new function toggleEditingState that toggles editingState between 'fullEdit' and 'arrange'. When switching to arrange, also clear editingTextNode (exit any in-progress text editing).",
+    "Step 3 - Update the M key handler (line ~2098). Change it from calling toggleAppMode to calling toggleEditingState. The M key should toggle between Full Edit and Arrange modes only. Add a guard: if isPreviewActive is true, the M key should do nothing (user must exit preview first, OR optionally just ignore M in preview).",
+    "Step 4 - Add a new keyboard shortcut for Preview mode. Based on the spec saying 'a separate keyboard shortcut (to be assigned later)', use Shift+M or another available key. For now, keep the existing toolbar button for Preview but assign it to call togglePreviewMode instead of the old toggleAppMode.",
+    "Step 5 - Update the canvas background color in the main element (line ~5770). Currently uses `bg-[#1e1e2e]`. Change to: when isPreviewActive is true, use `bg-[#282828]`; when isPreviewActive is false (both Full Edit and Arrange modes), use `bg-[#012e38]`. Update the className template literal accordingly.",
+    "Step 6 - Update the header toolbar mode toggle button (line ~5512). Replace the single Edit/Preview toggle button with a mode indicator that shows three states. The button at line ~5512 should show: 'Full Edit', 'Arrange', or 'Preview' with appropriate icons and colors. Full Edit: Pencil icon with indigo styling. Arrange: MousePointer icon with cyan/teal styling. Preview: Eye icon with amber styling. Clicking cycles or provides toggle behavior. Additionally, update the side toolbar button at line ~6483 similarly.",
+    "Step 7 - Update the inline text editing guards in the card rendering section (lines ~6205-6230). The existing `editMode` variable already guards entering text editing (title click and content click). Since `editMode = isFullEditMode && !isPreviewActive`, this automatically blocks text editing in both Arrange mode and Preview mode. Verify no additional changes are needed for inline editing on cards.",
+    "Step 8 - Update the CardEditorPanel.jsx. Currently it receives isPreviewMode prop. In Arrange mode, card content editing should also be blocked (the spec says card content cannot be edited in Arrange mode). Change the prop to pass a combined boolean: `isPreviewMode || isArrangeMode` as the prop value, OR pass both flags and let the panel handle them appropriately. The CardEditorPanel should block title and content editing when in Arrange or Preview mode, but still allow theme changes in Arrange mode (since that is not card content editing). Update CardEditorPanel to accept an `isArrangeMode` prop separately so it can allow theme picking in Arrange but not in Preview.",
+    "Step 9 - Update all existing isPreviewMode guards in App.jsx. Search for every occurrence of `isPreviewMode` in handler functions (addNode, handleContextMenu, cutNode, etc.) and ensure they still correctly reference the derived `isPreviewMode` variable. Since we kept the same variable name, these should work without changes. Verify the save-prevention logic (lines ~1233, 1314) still references `isPreviewMode`.",
+    "Step 10 - Update the handlePointerDownMain on the canvas (line ~5771). In Preview mode, the existing logic blocks dragging nodes (line ~6144 checks isPreviewMode). In Arrange mode, dragging should still work (it currently does since isPreviewMode is false). Verify this is correct.",
+    "Step 11 - Ensure the showCardEditorPanel E key shortcut still works. In Arrange mode, the Card Editor panel can open but should show content as read-only (handled by step 8). In Preview mode, the Card Editor can also open but everything should be read-only.",
+    "Step 12 - Add a visual mode indicator on the canvas. Add a small floating badge/pill in the bottom-left or top-center of the canvas that shows the current mode name ('Full Edit', 'Arrange', or 'Preview') so users always know which mode they are in. Style it subtly but clearly visible."
+  ],
+  "acceptance_criteria": [
+    "npm run build succeeds without errors",
+    "Two independent state variables exist: editingState ('fullEdit'|'arrange') and isPreviewActive (boolean)",
+    "M key toggles between Full Edit and Arrange modes (not Preview)",
+    "A dedicated toolbar button toggles Preview mode on/off",
+    "Exiting Preview mode returns to whichever editing state was active before (Full Edit or Arrange)",
+    "In Full Edit mode: all editing features work including inline text editing on cards",
+    "In Arrange mode: all editing features work EXCEPT inline card content/title editing is blocked",
+    "In Preview mode: no data modifications are possible, canvas is read-only",
+    "Canvas background color is #012e38 in Full Edit and Arrange modes",
+    "Canvas background color is #282828 in Preview mode",
+    "CardEditorPanel blocks content editing in Arrange mode but allows theme changes",
+    "CardEditorPanel blocks all editing in Preview mode",
+    "A visible mode indicator shows the current mode on the canvas"
+  ],
+  "verification": [
+    "Run `npm run build` in /projects/sandbox/Upsworth-mind and confirm it succeeds without errors"
+  ],
+  "blocked_reason": null,
+  "findings": "Build passes cleanly. No test framework exists so verification is build-only. The M key handler uses a functional updater pattern (setIsPreviewActive with nested setEditingState) to avoid stale closure issues with the empty dependency array useEffect. All existing isPreviewMode guards in the codebase are preserved since the variable name is the same. The toggleEditingState useCallback is kept as a standalone function for toolbar button onClick usage."
+}

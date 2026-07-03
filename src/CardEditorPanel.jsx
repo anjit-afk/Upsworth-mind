@@ -16,7 +16,7 @@ const THEME_OPTIONS = [
   { key: 'slate', name: 'Neutral Slate', color: '#e2e8f0' },
 ];
 
-export default function CardEditorPanel({ selectedNode, onUpdateNode, onSnapshot, onClose, isPreviewMode }) {
+export default function CardEditorPanel({ selectedNode, onUpdateNode, onSnapshot, onClose, isPreviewMode, isArrangeMode }) {
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
   const [theme, setTheme] = useState('blue');
@@ -53,14 +53,14 @@ export default function CardEditorPanel({ selectedNode, onUpdateNode, onSnapshot
   const currentThemeColor = THEME_OPTIONS.find((opt) => opt.key === theme)?.color || '#bfdbfe';
 
   const handleTitleChange = (e) => {
-    if (isPreviewMode) return;
+    if (isPreviewMode || isArrangeMode) return;
     const newTitle = e.target.value;
     setTitle(newTitle);
     onUpdateNode({ title: newTitle });
   };
 
   const handleContentChange = (e) => {
-    if (isPreviewMode) return;
+    if (isPreviewMode || isArrangeMode) return;
     const newContent = e.target.value;
     setContent(newContent);
     onUpdateNode({ content: newContent });
@@ -167,6 +167,7 @@ export default function CardEditorPanel({ selectedNode, onUpdateNode, onSnapshot
               value={title}
               onChange={handleTitleChange}
               onFocus={() => onSnapshot()}
+              readOnly={isPreviewMode || isArrangeMode}
               className="w-full text-xs bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-700 focus:outline-none focus:ring-1 focus:ring-cyan-300 focus:border-cyan-300"
               placeholder="Card title..."
             />
@@ -179,6 +180,7 @@ export default function CardEditorPanel({ selectedNode, onUpdateNode, onSnapshot
               value={content}
               onChange={handleContentChange}
               onFocus={() => onSnapshot()}
+              readOnly={isPreviewMode || isArrangeMode}
               className="w-full flex-1 text-xs bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-700 placeholder-slate-400 resize-none focus:outline-none focus:ring-1 focus:ring-cyan-300 focus:border-cyan-300 min-h-[120px]"
               placeholder="Write content here... (supports markdown)"
             />
