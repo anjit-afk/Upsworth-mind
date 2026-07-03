@@ -445,6 +445,7 @@ export default function WorkflowApp() {
   const fullBackupInputRef = useRef(null);
   const partialImportInputRef = useRef(null);
   const animTimerRef = useRef(null);
+  const toggleEditingStateRef = useRef(null);
 
   // --- Stable debounced saver instances (created once, reused across re-renders) ---
   const debouncedWorkspaceSaverRef = useRef(createDebouncedSaver(300));
@@ -1503,6 +1504,9 @@ export default function WorkflowApp() {
 
   // --- Toggle Preview Mode (on/off overlay) ---
   const togglePreviewMode = useCallback(async () => {
+    // Capture the transition direction before the state update
+    const wasInPreview = isPreviewActive;
+
     setIsPreviewActive(prev => {
       if (!prev) {
         // Switching to Preview: cancel in-progress editing, clear drag states, close menus
@@ -1532,8 +1536,8 @@ export default function WorkflowApp() {
     });
 
     // If switching from preview back to editing, hydrate data from storage/server
-    // This runs outside the state updater to avoid side effects inside a reducer
-    if (isPreviewActive) {
+    // Use the captured value (wasInPreview) to correctly determine exit direction
+    if (wasInPreview) {
       try {
         if (activeProjectId) {
           const hydrated = await hydrateProject(activeProjectId);
@@ -1574,6 +1578,7 @@ export default function WorkflowApp() {
       }
     });
   }, [isPreviewActive]);
+  toggleEditingStateRef.current = toggleEditingState;
 
   // --- Copy/Cut/Paste Node Functions ---
   const copyNode = useCallback((nodeId) => {
@@ -2122,19 +2127,10 @@ export default function WorkflowApp() {
       if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
       if (e.key === 'm' || e.key === 'M') {
         e.preventDefault();
-        // Use functional updater to avoid stale closure issues
-        setIsPreviewActive(currentPreview => {
-          if (currentPreview) return currentPreview; // Do nothing in preview mode
-          setEditingState(prev => {
-            if (prev === 'fullEdit') {
-              setEditingTextNode(null);
-              return 'arrange';
-            } else {
-              return 'fullEdit';
-            }
-          });
-          return currentPreview;
-        });
+        // Call the shared toggleEditingState via ref to avoid duplicating logic
+        if (toggleEditingStateRef.current) {
+          toggleEditingStateRef.current();
+        }
       }
     };
     window.addEventListener('keydown', handleEditModeKey);
@@ -5816,7 +5812,7 @@ export default function WorkflowApp() {
         {/* --- Main Workspace Canvas Area --- */}
         <main
           ref={workspaceRef}
-          className={`${showClonePanel ? 'flex-1 min-w-0' : 'flex-1'} relative overflow-hidden ${showClonePanel ? 'bg-[#012e38]' : (isPreviewMode ? 'bg-[#282828]' : 'bg-[#012e38]')} touch-none text-slate-800 transition-all duration-300 ${isPreviewMode ? 'ring-2 ring-inset ring-amber-400/50' : ''}`}
+          className={`${showClonePanel ? 'flex-1 min-w-0' : 'flex-1'} relative overflow-hidden ${isPreviewMode ? 'bg-[#282828]' : 'bg-[#012e38]'} touch-none text-slate-800 transition-all duration-300 ${isPreviewMode ? 'ring-2 ring-inset ring-amber-400/50' : ''}`}
           onPointerDown={handlePointerDownMain}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
@@ -6407,6 +6403,7 @@ export default function WorkflowApp() {
                 }}
                 onDoubleClick={(e) => {
                   e.stopPropagation();
+                  if (isPreviewMode) return;
                   if (pinDraggedRef.current) { pinDraggedRef.current = false; return; }
                   setEditingPinOnCanvas(editingPinOnCanvas === pin.id ? null : pin.id);
                   setSelectedPinId(pin.id);
