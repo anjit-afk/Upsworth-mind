@@ -1,0 +1,7 @@
+{
+  "task_id": "task-multi-object-copy-paste",
+  "task_description": "Implement multi-object copy/cut/paste for the canvas workspace app - when multiple objects are selected, Ctrl+C/X/V should copy/cut/paste all selected items as a single clipboard unit, preserving relative positions, relationships, and generating new IDs",
+  "status": "in_progress",
+  "feature_order": ["FEAT-001"],
+  "blocked_reason": null
+}
