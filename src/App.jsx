@@ -2118,6 +2118,7 @@ export default function WorkflowApp() {
         id: imageIdMap[img.id],
         x: img.x + pasteX,
         y: img.y + pasteY,
+        groupId: img.groupId ? (groupIdMap[img.groupId] || null) : null,
         workspaceId: activeTab
       }));
 
