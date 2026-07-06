@@ -526,6 +526,7 @@ export default function WorkflowApp() {
   const [isMultiSelecting, setIsMultiSelecting] = useState(false);
   const [selectionMenuOpen, setSelectionMenuOpen] = useState(false);
   const selectionMenuRef = useRef(null);
+  const multiPasteCounterRef = useRef(0);
 
   // --- Toast Notification ---
   const [toastMessage, setToastMessage] = useState('');
@@ -1870,6 +1871,237 @@ export default function WorkflowApp() {
     }
   }, [takeSnapshot, nextId, transform, updateActiveWorkspace, setWorkspaces, activeTab]);
 
+  // --- Multi-Selection Copy/Cut/Paste Functions ---
+  const copySelection = useCallback((action = 'copy') => {
+    if (action === 'cut' && isPreviewMode) return;
+    if (selectedNodeIds.length === 0) return;
+
+    const images = activeWs?.images || [];
+    const nodeIdSet = new Set(nodes.map(n => n.id));
+    const imageIdSet = new Set(images.map(img => img.id));
+    const groupIdSet = new Set(groups.map(g => g.id));
+
+    // Separate selectedNodeIds into node IDs, image IDs, and group IDs
+    let selectedNodes = [];
+    let selectedImageIds = [];
+    let selectedGroupIds = [];
+    selectedNodeIds.forEach(id => {
+      if (nodeIdSet.has(id)) selectedNodes.push(id);
+      else if (imageIdSet.has(id)) selectedImageIds.push(id);
+      else if (groupIdSet.has(id)) selectedGroupIds.push(id);
+    });
+
+    // For each selected group, collect all descendants (groups + nodes) even if not directly selected
+    const allGroupIds = new Set(selectedGroupIds);
+    const allNodeIds = new Set(selectedNodes);
+    selectedGroupIds.forEach(gId => {
+      const { descendantGroupIds, descendantNodeIds } = getDescendants(gId, groups, nodes);
+      descendantGroupIds.forEach(dgId => allGroupIds.add(dgId));
+      descendantNodeIds.forEach(dnId => allNodeIds.add(dnId));
+      // Also add direct child nodes of the group
+      nodes.filter(n => n.groupId === gId).forEach(n => allNodeIds.add(n.id));
+    });
+
+    // Collect image IDs (not expanded via groups - images don't belong to groups)
+    const allImageIds = new Set(selectedImageIds);
+
+    // Collect all edges where BOTH source and target are in the final set of selected node/image IDs
+    const allEndpoints = new Set([...allNodeIds, ...allImageIds]);
+    const selectedEdges = edges.filter(e => allEndpoints.has(e.source) && allEndpoints.has(e.target));
+
+    // Compute bounding box origin (min x, min y of all selected objects)
+    let minX = Infinity;
+    let minY = Infinity;
+    const nodeData = nodes.filter(n => allNodeIds.has(n.id));
+    const groupData = groups.filter(g => allGroupIds.has(g.id));
+    const imageData = images.filter(img => allImageIds.has(img.id));
+
+    nodeData.forEach(n => { if (n.x < minX) minX = n.x; if (n.y < minY) minY = n.y; });
+    groupData.forEach(g => { if (g.x < minX) minX = g.x; if (g.y < minY) minY = g.y; });
+    imageData.forEach(img => { if (img.x < minX) minX = img.x; if (img.y < minY) minY = img.y; });
+
+    if (minX === Infinity) minX = 0;
+    if (minY === Infinity) minY = 0;
+
+    // Store positions relative to bounding box origin
+    const clipData = {
+      nodes: nodeData.map(n => ({ ...n, x: n.x - minX, y: n.y - minY })),
+      groups: groupData.map(g => ({ ...g, x: g.x - minX, y: g.y - minY })),
+      images: imageData.map(img => ({ ...img, x: img.x - minX, y: img.y - minY })),
+      edges: selectedEdges,
+      action: action,
+      sourceWorkspaceId: activeTab,
+      sourceNodeIds: [...allNodeIds],
+      sourceGroupIds: [...allGroupIds],
+      sourceImageIds: [...allImageIds],
+      timestamp: Date.now()
+    };
+
+    localStorage.setItem('nexus-clipboard-multi', JSON.stringify(clipData));
+    localStorage.removeItem('nexus-clipboard');
+    localStorage.removeItem('nexus-clipboard-group');
+    multiPasteCounterRef.current = 0;
+  }, [selectedNodeIds, nodes, edges, groups, activeWs, activeTab, isPreviewMode]);
+
+  const cutSelection = useCallback(() => {
+    copySelection('cut');
+  }, [copySelection]);
+
+  const pasteSelection = useCallback(() => {
+    if (isPreviewMode) return;
+    const clipJson = localStorage.getItem('nexus-clipboard-multi');
+    if (!clipJson) return;
+    try {
+      const clipData = JSON.parse(clipJson);
+      if (!clipData.nodes && !clipData.groups && !clipData.images) return;
+
+      takeSnapshot();
+
+      // Calculate paste position: center of viewport with offset
+      let pasteX, pasteY;
+      if (workspaceRef.current) {
+        const rect = workspaceRef.current.getBoundingClientRect();
+        pasteX = (rect.width / 2 - transform.x) / transform.scale;
+        pasteY = (rect.height / 2 - transform.y) / transform.scale;
+      } else {
+        pasteX = 200;
+        pasteY = 200;
+      }
+      // Apply offset for repeated pastes
+      const offset = multiPasteCounterRef.current * 20;
+      pasteX += offset;
+      pasteY += offset;
+      multiPasteCounterRef.current += 1;
+
+      // Generate new unique IDs
+      let idCounter = nextId;
+      const groupIdMap = {};
+      const nodeIdMap = {};
+      const imageIdMap = {};
+
+      (clipData.groups || []).forEach(g => {
+        groupIdMap[g.id] = `g-${Date.now()}-${idCounter}`;
+        idCounter++;
+      });
+      (clipData.nodes || []).forEach(n => {
+        nodeIdMap[n.id] = idCounter.toString();
+        idCounter++;
+      });
+      (clipData.images || []).forEach(img => {
+        imageIdMap[img.id] = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      });
+
+      // Create new groups with remapped IDs
+      const newGroups = (clipData.groups || []).map(g => ({
+        ...g,
+        id: groupIdMap[g.id],
+        x: g.x + pasteX,
+        y: g.y + pasteY,
+        parentGroupId: g.parentGroupId ? (groupIdMap[g.parentGroupId] || null) : null,
+        workspaceId: activeTab
+      }));
+
+      // Create new nodes with remapped IDs
+      const newNodes = (clipData.nodes || []).map(n => ({
+        ...n,
+        id: nodeIdMap[n.id],
+        x: n.x + pasteX,
+        y: n.y + pasteY,
+        groupId: n.groupId ? (groupIdMap[n.groupId] || null) : null,
+        cloneSourceId: null,
+        workspaceId: activeTab
+      }));
+
+      // Create new images with new IDs but same URL/src
+      const newImages = (clipData.images || []).map(img => ({
+        ...img,
+        id: imageIdMap[img.id],
+        x: img.x + pasteX,
+        y: img.y + pasteY,
+        workspaceId: activeTab
+      }));
+
+      // Create new edges - only include edges where both endpoints have been remapped
+      const allIdMap = { ...nodeIdMap, ...imageIdMap };
+      const newEdges = (clipData.edges || []).filter(e => allIdMap[e.source] && allIdMap[e.target]).map(e => ({
+        ...e,
+        id: `e-${Date.now()}-${idCounter++}`,
+        source: allIdMap[e.source],
+        target: allIdMap[e.target],
+        workspaceId: activeTab
+      }));
+
+      if (clipData.action === 'cut') {
+        setWorkspaces(prev => prev.map(ws => {
+          if (ws.id === activeTab) {
+            let updatedNodes = [...ws.nodes, ...newNodes];
+            let updatedGroups = [...ws.groups, ...newGroups];
+            let updatedEdges = [...ws.edges, ...newEdges];
+            let updatedImages = [...(ws.images || []), ...newImages];
+            // If source is also active workspace, remove originals
+            if (clipData.sourceWorkspaceId === activeTab) {
+              const sourceNodeSet = new Set(clipData.sourceNodeIds || []);
+              const sourceGroupSet = new Set(clipData.sourceGroupIds || []);
+              const sourceImageSet = new Set(clipData.sourceImageIds || []);
+              updatedNodes = updatedNodes.filter(n => !sourceNodeSet.has(n.id));
+              updatedGroups = updatedGroups.filter(g => !sourceGroupSet.has(g.id));
+              updatedImages = updatedImages.filter(img => !sourceImageSet.has(img.id));
+              updatedEdges = updatedEdges.filter(e => !sourceNodeSet.has(e.source) && !sourceNodeSet.has(e.target) && !sourceImageSet.has(e.source) && !sourceImageSet.has(e.target));
+            }
+            return {
+              ...ws,
+              nodes: updatedNodes,
+              edges: updatedEdges,
+              groups: computeLayout(updatedGroups, updatedNodes),
+              images: updatedImages
+            };
+          } else if (ws.id === clipData.sourceWorkspaceId) {
+            // Remove source objects from different workspace
+            const sourceNodeSet = new Set(clipData.sourceNodeIds || []);
+            const sourceGroupSet = new Set(clipData.sourceGroupIds || []);
+            const sourceImageSet = new Set(clipData.sourceImageIds || []);
+            const updatedNodes = ws.nodes.filter(n => !sourceNodeSet.has(n.id));
+            return {
+              ...ws,
+              nodes: updatedNodes,
+              edges: ws.edges.filter(e => !sourceNodeSet.has(e.source) && !sourceNodeSet.has(e.target) && !sourceImageSet.has(e.source) && !sourceImageSet.has(e.target)),
+              groups: computeLayout(ws.groups.filter(g => !sourceGroupSet.has(g.id)), updatedNodes),
+              images: (ws.images || []).filter(img => !sourceImageSet.has(img.id))
+            };
+          }
+          return ws;
+        }));
+        // Clear cut action after paste so originals aren't removed again
+        clipData.action = 'copy';
+        localStorage.setItem('nexus-clipboard-multi', JSON.stringify(clipData));
+      } else {
+        // Copy: just add to active workspace
+        updateActiveWorkspace(ws => {
+          const updatedNodes = [...ws.nodes, ...newNodes];
+          const updatedGroups = [...ws.groups, ...newGroups];
+          const updatedEdges = [...ws.edges, ...newEdges];
+          const updatedImages = [...(ws.images || []), ...newImages];
+          return {
+            nodes: updatedNodes,
+            edges: updatedEdges,
+            groups: computeLayout(updatedGroups, updatedNodes),
+            images: updatedImages
+          };
+        });
+      }
+
+      setNextId(idCounter);
+      // Select all newly pasted objects
+      setSelectedNodeIds([
+        ...newNodes.map(n => n.id),
+        ...newImages.map(img => img.id),
+        ...newGroups.map(g => g.id)
+      ]);
+    } catch (e) {
+      // Invalid clipboard data, ignore
+    }
+  }, [isPreviewMode, takeSnapshot, nextId, transform, updateActiveWorkspace, setWorkspaces, activeTab]);
+
   useEffect(() => {
     const handleKeyDown = (e) => {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
@@ -1881,7 +2113,10 @@ export default function WorkflowApp() {
         e.preventDefault();
         performRedo();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
-        if (focusedGroupId) {
+        if (selectedNodeIds.length > 0) {
+          e.preventDefault();
+          copySelection('copy');
+        } else if (focusedGroupId) {
           e.preventDefault();
           copyGroup(focusedGroupId);
         } else if (focusedNodeId) {
@@ -1889,7 +2124,10 @@ export default function WorkflowApp() {
           copyNode(focusedNodeId);
         }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x') {
-        if (focusedGroupId) {
+        if (selectedNodeIds.length > 0) {
+          e.preventDefault();
+          cutSelection();
+        } else if (focusedGroupId) {
           e.preventDefault();
           cutGroup(focusedGroupId);
         } else if (focusedNodeId) {
@@ -1898,8 +2136,10 @@ export default function WorkflowApp() {
         }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
         e.preventDefault();
-        // Prefer group clipboard if it exists
-        if (localStorage.getItem('nexus-clipboard-group')) {
+        // Prefer multi clipboard first, then group, then single node
+        if (localStorage.getItem('nexus-clipboard-multi')) {
+          pasteSelection();
+        } else if (localStorage.getItem('nexus-clipboard-group')) {
           pasteGroup();
         } else {
           pasteNode();
@@ -1908,7 +2148,7 @@ export default function WorkflowApp() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [performUndo, performRedo, copyNode, cutNode, pasteNode, copyGroup, cutGroup, pasteGroup, focusedNodeId, focusedGroupId]);
+  }, [performUndo, performRedo, copyNode, cutNode, pasteNode, copyGroup, cutGroup, pasteGroup, copySelection, cutSelection, pasteSelection, selectedNodeIds, focusedNodeId, focusedGroupId]);
 
   // --- Escape key clears multi-selection ---
   useEffect(() => {

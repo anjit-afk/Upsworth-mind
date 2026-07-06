@@ -2,7 +2,7 @@
   "id": "FEAT-002",
   "type": "feat",
   "description": "Implement multi-object copy, cut, and paste functionality that handles selectedNodeIds (which contains a mix of node IDs, image IDs, and group IDs) as a unified clipboard operation, preserving layout, relationships, and group membership.",
-  "status": "pending",
+  "status": "in_progress",
   "steps": [
     "Step 1 - Add a new multi-selection clipboard localStorage key 'nexus-clipboard-multi' and a paste counter state variable (for offset on repeated pastes). Add this state near line 524-527 where other multi-selection states are defined.",
     "Step 2 - Create a 'copySelection' function (useCallback) that: (a) Reads selectedNodeIds to separate them into node IDs, image IDs (from activeWs.images), and group IDs (from groups array). (b) For each selected group, uses getDescendants() to collect all descendant groups and nodes that belong to it, and includes those in the clipboard even if not directly selected. (c) Collects all edges where BOTH source and target are in the final set of selected node/image IDs. (d) Stores all positions relative to the bounding box origin (min x, min y of all selected objects). (e) Saves to localStorage key 'nexus-clipboard-multi' as JSON with: { nodes: [...], groups: [...], images: [...], edges: [...], action: 'copy'|'cut', sourceWorkspaceId, sourceNodeIds, sourceGroupIds, sourceImageIds, timestamp }. (f) Clears 'nexus-clipboard' and 'nexus-clipboard-group' to avoid conflicts.",
