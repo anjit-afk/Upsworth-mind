@@ -1,0 +1,28 @@
+{
+  "project_type": "React + Vite canvas/whiteboard application",
+  "language": "JavaScript (JSX)",
+  "build_system": "Vite with npm",
+  "test_framework": "None configured - no test runner, no test files",
+  "build_command": "npm run build",
+  "test_command": "No test command available - validation via build only",
+  "verification_instructions": "Run 'npm run build' to verify the project compiles without errors. No automated tests exist.",
+  "snapshot_or_generated_files": null,
+  "setup_instructions": "cd /projects/sandbox/Upsworth-mind && npm install",
+  "environment_constraints": "No test framework. No Docker daemon needed. The main application logic is in a single 7396-line App.jsx file.",
+  "contribution_requirements": "No CONTRIBUTING.md found. Standard git workflow.",
+  "key_patterns": {
+    "state_management": "React useState/useCallback hooks. Workspaces array contains nodes, edges, groups, images, pins.",
+    "workspace_update": "updateActiveWorkspace(ws => ({...changes})) for simple updates. setWorkspaces(prev => prev.map(...)) for cross-workspace operations.",
+    "undo_redo": "takeSnapshot() before mutations captures {workspaces, activeTab, nextId} to pastRef. performUndo/performRedo restore from stack.",
+    "id_generation": "nextId state counter (integer), incremented via setNextId. Groups use `g-${Date.now()}-${idCounter}`. Edges use `e-${Date.now()}-${idCounter}`. Images use `img-${Date.now()}-${randomStr}`.",
+    "clipboard_storage": "localStorage keys: 'nexus-clipboard' (single node) and 'nexus-clipboard-group' (group with descendants).",
+    "selection_model": "selectedNodeIds[] can contain IDs of nodes, images, AND groups (all mixed). Rubber-band selection populates it from all three types.",
+    "keyboard_handling": "useEffect with window keydown listener. Checks e.target.tagName to skip when in input/textarea.",
+    "copy_paste_single": "copyNode/cutNode/pasteNode for single nodes. copyGroup/cutGroup/pasteGroup for single groups with descendants.",
+    "relative_positioning": "Group copy stores positions relative to root group origin (x - originX, y - originY)."
+  },
+  "relevant_files": [
+    "src/App.jsx - main file containing all copy/paste logic, keyboard handlers, selection state, and workspace state"
+  ],
+  "directory_structure": "src/App.jsx (7396 lines - monolithic component with all logic), src/main.jsx (entry), src/firebase.js, src/persistenceService.js, src/imageStorageService.js, src/CardEditorPanel.jsx, src/MiniMap.jsx, src/PinPanel.jsx, src/ReminderPanel.jsx, src/FullTaskManager.jsx, src/MarkdownRenderer.jsx"
+}

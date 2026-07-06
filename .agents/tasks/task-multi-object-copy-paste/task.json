@@ -1,0 +1,7 @@
+{
+  "task_id": "task-multi-object-copy-paste",
+  "task_description": "Implement multi-object copy/cut/paste for the canvas whiteboard application. When multiple objects are selected via rubber-band selection, Ctrl+C/X/V should operate on the entire selection as a unit, preserving layout, relationships, group membership, and generating new IDs. Behaves like Figma/Miro.",
+  "status": "in_progress",
+  "feature_order": ["FEAT-001", "FEAT-002"],
+  "blocked_reason": null
+}

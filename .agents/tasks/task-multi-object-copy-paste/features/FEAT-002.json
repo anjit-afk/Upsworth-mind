@@ -1,0 +1,34 @@
+{
+  "id": "FEAT-002",
+  "type": "feat",
+  "description": "Implement multi-object copy, cut, and paste functionality that handles selectedNodeIds (which contains a mix of node IDs, image IDs, and group IDs) as a unified clipboard operation, preserving layout, relationships, and group membership.",
+  "status": "pending",
+  "steps": [
+    "Step 1 - Add a new multi-selection clipboard localStorage key 'nexus-clipboard-multi' and a paste counter state variable (for offset on repeated pastes). Add this state near line 524-527 where other multi-selection states are defined.",
+    "Step 2 - Create a 'copySelection' function (useCallback) that: (a) Reads selectedNodeIds to separate them into node IDs, image IDs (from activeWs.images), and group IDs (from groups array). (b) For each selected group, uses getDescendants() to collect all descendant groups and nodes that belong to it, and includes those in the clipboard even if not directly selected. (c) Collects all edges where BOTH source and target are in the final set of selected node/image IDs. (d) Stores all positions relative to the bounding box origin (min x, min y of all selected objects). (e) Saves to localStorage key 'nexus-clipboard-multi' as JSON with: { nodes: [...], groups: [...], images: [...], edges: [...], action: 'copy'|'cut', sourceWorkspaceId, sourceNodeIds, sourceGroupIds, sourceImageIds, timestamp }. (f) Clears 'nexus-clipboard' and 'nexus-clipboard-group' to avoid conflicts.",
+    "Step 3 - Create a 'cutSelection' function that: (a) Calls copySelection logic but sets action to 'cut'. (b) Stores the source IDs for later deletion on paste.",
+    "Step 4 - Create a 'pasteSelection' function (useCallback) that: (a) Reads from 'nexus-clipboard-multi' localStorage. (b) Calls takeSnapshot() for undo/redo (single entry). (c) Calculates paste position: center of viewport if no target specified. Applies a +20px X and +20px Y offset for each repeated paste (track paste count in a ref, reset when clipboard changes). (d) Generates new unique IDs for all groups (using `g-${Date.now()}-${idCounter}` pattern), all nodes (using `idCounter.toString()` pattern), all images (using `img-${Date.now()}-${randomStr}` pattern), and all edges (using `e-${Date.now()}-${idCounter}` pattern). (e) Creates ID maps: oldGroupId -> newGroupId, oldNodeId -> newNodeId, oldImageId -> newImageId. (f) Remaps all internal references: node.groupId -> new group ID, group.parentGroupId -> new parent group ID, edge.source/target -> new node/image IDs. (g) Applies paste position offset to all relative positions. (h) If action is 'cut', removes source objects from their workspace (handling same-workspace and cross-workspace cases like pasteGroup does). (i) Adds all new objects to the active workspace using setWorkspaces/updateActiveWorkspace. (j) Calls computeLayout for groups. (k) Updates nextId counter. (l) Sets selectedNodeIds to all newly pasted object IDs (nodes + images + groups) so user can immediately drag them. (m) Increments the paste counter ref for offset on next paste.",
+    "Step 5 - Modify the keyboard handler useEffect (around line 1870-1911) to: (a) For Ctrl+C: Check selectedNodeIds.length > 0 FIRST (before checking focusedGroupId/focusedNodeId). If multi-selected, call copySelection(). (b) For Ctrl+X: Check selectedNodeIds.length > 0 FIRST. If multi-selected, call cutSelection(). (c) For Ctrl+V: Check 'nexus-clipboard-multi' localStorage FIRST (before checking nexus-clipboard-group). If present, call pasteSelection(). (d) Add selectedNodeIds and the new functions to the useEffect dependency array.",
+    "Step 6 - Reset the paste offset counter when the clipboard content changes (new copy/cut operation), so repeated-paste offset starts fresh each time.",
+    "Step 7 - Ensure images are NOT duplicated in storage - only the image object is duplicated with a new ID but the same url/src reference. The existing image file/URL is reused."
+  ],
+  "acceptance_criteria": [
+    "Ctrl+C with multiple objects selected (via rubber-band) creates a 'nexus-clipboard-multi' entry in localStorage containing all selected nodes, images, groups, and edges between them",
+    "Ctrl+V pastes all objects with new unique IDs, preserving exact relative positions",
+    "Internal edges between pasted objects reference the new IDs correctly",
+    "Group membership (node.groupId, group.parentGroupId) is remapped to new group IDs",
+    "Edges to objects NOT in the selection are NOT recreated",
+    "Images reuse the same URL/src - no new storage upload",
+    "Ctrl+X copies to clipboard and then removes originals from the workspace on paste",
+    "Repeated Ctrl+V applies +20px offset each time",
+    "After paste, selectedNodeIds contains all newly pasted object IDs",
+    "Undo after paste removes entire pasted selection in one step",
+    "Existing single-node and single-group copy/paste still works (fallback when nothing multi-selected)",
+    "'npm run build' passes with no errors"
+  ],
+  "verification": [
+    "npm run build completes successfully with exit code 0"
+  ],
+  "blocked_reason": null,
+  "findings": ""
+}
