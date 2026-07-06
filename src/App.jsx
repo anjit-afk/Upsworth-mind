@@ -1901,6 +1901,12 @@ export default function WorkflowApp() {
       if (!allNodeIds.includes(n.id)) allNodeIds.push(n.id);
     });
 
+    // Also include images that belong to selected groups but weren't individually selected
+    const imagesInSelectedGroups = (activeWs?.images || []).filter(img => img.groupId && allGroupIds.includes(img.groupId));
+    imagesInSelectedGroups.forEach(img => {
+      if (!allImageIds.includes(img.id)) allImageIds.push(img.id);
+    });
+
     const allNodes = nodes.filter(n => allNodeIds.includes(n.id));
     const allGroups = groups.filter(g => allGroupIds.includes(g.id));
     const allImages = (activeWs?.images || []).filter(img => allImageIds.includes(img.id));
@@ -1979,6 +1985,12 @@ export default function WorkflowApp() {
     const nodesInSelectedGroups = nodes.filter(n => n.groupId && allGroupIds.includes(n.groupId));
     nodesInSelectedGroups.forEach(n => {
       if (!allNodeIds.includes(n.id)) allNodeIds.push(n.id);
+    });
+
+    // Also include images that belong to selected groups but weren't individually selected
+    const imagesInSelectedGroups = (activeWs?.images || []).filter(img => img.groupId && allGroupIds.includes(img.groupId));
+    imagesInSelectedGroups.forEach(img => {
+      if (!allImageIds.includes(img.id)) allImageIds.push(img.id);
     });
 
     const allNodes = nodes.filter(n => allNodeIds.includes(n.id));
@@ -2123,7 +2135,7 @@ export default function WorkflowApp() {
         source: nodeIdMap[e.source] || e.source,
         target: nodeIdMap[e.target] || e.target,
         workspaceId: activeTab
-      })).filter(e => nodeIdMap[e.source] !== undefined || nodeIdMap[e.target] !== undefined);
+      }));
 
       // Only keep edges where both source and target were remapped (both were in clipboard)
       const newNodeIdSet = new Set(newNodes.map(n => n.id));
@@ -2217,7 +2229,7 @@ export default function WorkflowApp() {
         performRedo();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
         e.preventDefault();
-        if (selectedNodeIds.length > 1) {
+        if (selectedNodeIds.length > 0) {
           copyMultiSelection(selectedNodeIds);
         } else if (focusedGroupId) {
           copyGroup(focusedGroupId);
@@ -2226,7 +2238,7 @@ export default function WorkflowApp() {
         }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x') {
         e.preventDefault();
-        if (selectedNodeIds.length > 1) {
+        if (selectedNodeIds.length > 0) {
           cutMultiSelection(selectedNodeIds);
         } else if (focusedGroupId) {
           cutGroup(focusedGroupId);
