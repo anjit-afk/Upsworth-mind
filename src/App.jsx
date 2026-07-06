@@ -1594,6 +1594,7 @@ export default function WorkflowApp() {
     };
     localStorage.setItem('nexus-clipboard', JSON.stringify(clipData));
     localStorage.removeItem('nexus-clipboard-group');
+    localStorage.removeItem('nexus-clipboard-multi');
   }, [nodes, activeTab]);
 
   const cutNode = useCallback((nodeId) => {
@@ -1609,6 +1610,7 @@ export default function WorkflowApp() {
     };
     localStorage.setItem('nexus-clipboard', JSON.stringify(clipData));
     localStorage.removeItem('nexus-clipboard-group');
+    localStorage.removeItem('nexus-clipboard-multi');
   }, [nodes, activeTab, isPreviewMode]);
 
   const pasteNode = useCallback((targetX, targetY) => {
@@ -1724,6 +1726,7 @@ export default function WorkflowApp() {
     };
     localStorage.setItem('nexus-clipboard-group', JSON.stringify(clipData));
     localStorage.removeItem('nexus-clipboard');
+    localStorage.removeItem('nexus-clipboard-multi');
   }, [groups, nodes, edges, activeTab]);
 
   const cutGroup = useCallback((groupId) => {
@@ -1755,6 +1758,7 @@ export default function WorkflowApp() {
     };
     localStorage.setItem('nexus-clipboard-group', JSON.stringify(clipData));
     localStorage.removeItem('nexus-clipboard');
+    localStorage.removeItem('nexus-clipboard-multi');
   }, [groups, nodes, edges, activeTab, isPreviewMode]);
 
   const pasteGroup = useCallback((targetX, targetY) => {
