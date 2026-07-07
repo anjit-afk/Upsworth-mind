@@ -7000,11 +7000,11 @@ export default function WorkflowApp() {
               <button className="w-full text-left px-4 py-2 hover:bg-indigo-50 text-xs font-semibold text-slate-700 flex items-center" onClick={() => { sendToBack(nodeContextMenu.nodeId); setNodeContextMenu(null); }}>
                 <ArrowDown className="w-3.5 h-3.5 mr-2 text-slate-500" /> Send to Back
               </button>
-              <button className="w-full text-left px-4 py-2 hover:bg-indigo-50 text-xs font-semibold text-slate-700 flex items-center" onClick={() => { copyNode(nodeContextMenu.nodeId); setNodeContextMenu(null); }}>
-                <Copy className="w-3.5 h-3.5 mr-2 text-slate-500" /> Copy Node
+              <button className="w-full text-left px-4 py-2 hover:bg-indigo-50 text-xs font-semibold text-slate-700 flex items-center" onClick={() => { if (selectedNodeIds.length > 1 && selectedNodeIds.includes(nodeContextMenu.nodeId)) { copyMultiSelection(selectedNodeIds); } else { copyNode(nodeContextMenu.nodeId); } setNodeContextMenu(null); }}>
+                <Copy className="w-3.5 h-3.5 mr-2 text-slate-500" /> {selectedNodeIds.length > 1 && selectedNodeIds.includes(nodeContextMenu.nodeId) ? 'Copy Selection' : 'Copy Node'}
               </button>
-              <button className="w-full text-left px-4 py-2 hover:bg-indigo-50 text-xs font-semibold text-slate-700 flex items-center" onClick={() => { cutNode(nodeContextMenu.nodeId); setNodeContextMenu(null); }}>
-                <Scissors className="w-3.5 h-3.5 mr-2 text-slate-500" /> Cut Node
+              <button className="w-full text-left px-4 py-2 hover:bg-indigo-50 text-xs font-semibold text-slate-700 flex items-center" onClick={() => { if (selectedNodeIds.length > 1 && selectedNodeIds.includes(nodeContextMenu.nodeId)) { cutMultiSelection(selectedNodeIds); } else { cutNode(nodeContextMenu.nodeId); } setNodeContextMenu(null); }}>
+                <Scissors className="w-3.5 h-3.5 mr-2 text-slate-500" /> {selectedNodeIds.length > 1 && selectedNodeIds.includes(nodeContextMenu.nodeId) ? 'Cut Selection' : 'Cut Node'}
               </button>
               <button className="w-full text-left px-4 py-2 hover:bg-violet-50 text-xs font-semibold text-slate-700 flex items-center" onClick={() => { cloneNode(nodeContextMenu.nodeId); setNodeContextMenu(null); }}>
                 <GitBranch className="w-3.5 h-3.5 mr-2 text-violet-500" /> Clone Node
@@ -7076,11 +7076,11 @@ export default function WorkflowApp() {
 
               <div className="h-px bg-slate-150 my-1 w-full" />
 
-              <button className="w-full text-left px-4 py-2 hover:bg-indigo-50 text-xs font-semibold text-slate-700 flex items-center" onClick={() => { copyGroup(groupContextMenu.groupId); setGroupContextMenu(null); }}>
-                <Copy className="w-3.5 h-3.5 mr-2 text-slate-500" /> Copy Group
+              <button className="w-full text-left px-4 py-2 hover:bg-indigo-50 text-xs font-semibold text-slate-700 flex items-center" onClick={() => { if (selectedNodeIds.length > 1 && selectedNodeIds.includes(groupContextMenu.groupId)) { copyMultiSelection(selectedNodeIds); } else { copyGroup(groupContextMenu.groupId); } setGroupContextMenu(null); }}>
+                <Copy className="w-3.5 h-3.5 mr-2 text-slate-500" /> {selectedNodeIds.length > 1 && selectedNodeIds.includes(groupContextMenu.groupId) ? 'Copy Selection' : 'Copy Group'}
               </button>
-              <button className="w-full text-left px-4 py-2 hover:bg-indigo-50 text-xs font-semibold text-slate-700 flex items-center" onClick={() => { cutGroup(groupContextMenu.groupId); setGroupContextMenu(null); }}>
-                <Scissors className="w-3.5 h-3.5 mr-2 text-slate-500" /> Cut Group
+              <button className="w-full text-left px-4 py-2 hover:bg-indigo-50 text-xs font-semibold text-slate-700 flex items-center" onClick={() => { if (selectedNodeIds.length > 1 && selectedNodeIds.includes(groupContextMenu.groupId)) { cutMultiSelection(selectedNodeIds); } else { cutGroup(groupContextMenu.groupId); } setGroupContextMenu(null); }}>
+                <Scissors className="w-3.5 h-3.5 mr-2 text-slate-500" /> {selectedNodeIds.length > 1 && selectedNodeIds.includes(groupContextMenu.groupId) ? 'Cut Selection' : 'Cut Group'}
               </button>
               
               <div className="h-px bg-slate-150 my-1 w-full" />
