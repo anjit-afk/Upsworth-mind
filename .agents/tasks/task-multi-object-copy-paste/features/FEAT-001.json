@@ -1,0 +1,36 @@
+{
+  "id": "FEAT-001",
+  "type": "feat",
+  "description": "Implement multi-object copy/cut/paste with full clipboard support for nodes, groups, images, edges, and proper ID remapping",
+  "status": "completed",
+  "steps": [
+    "Step 1: Create a feature branch named 'feature/multi-object-copy-paste' from main.",
+    "Step 2: In src/App.jsx, add three new functions after the existing pasteGroup function (around line 1870): copyMultiSelection, cutMultiSelection, pasteMultiSelection. These functions implement the multi-object clipboard logic.",
+    "Step 3: Implement copyMultiSelection(selectedIds). This function: (a) Collects all selected nodes from `nodes` array where id is in selectedIds, (b) Collects all selected images from `activeWs?.images || []` where id is in selectedIds, (c) Collects all selected groups from `groups` array where id is in selectedIds, (d) For selected groups, also recursively collects descendant groups and descendant nodes using getDescendants pattern (to include nested group contents even if not individually selected), (e) Collects edges where BOTH source and target are in the combined set of selected+descendant node IDs, (f) Computes a bounding-box origin (minX, minY) across all collected objects, (g) Stores all objects with positions relative to that origin, (h) Stores clipboard data in localStorage key 'nexus-clipboard-multi' as JSON with shape: { nodes: [...], groups: [...], images: [...], edges: [...], action: 'copy', sourceWorkspaceId, sourceNodeIds: [...all node IDs], sourceGroupIds: [...all group IDs], sourceImageIds: [...all image IDs], timestamp }, (i) Clears 'nexus-clipboard' and 'nexus-clipboard-group' localStorage keys to avoid conflicts.",
+    "Step 4: Implement cutMultiSelection(selectedIds). Same as copyMultiSelection but sets action to 'cut' and stores all source IDs for later deletion.",
+    "Step 5: Implement pasteMultiSelection(). This function: (a) Reads from localStorage 'nexus-clipboard-multi', (b) Calls takeSnapshot() for undo/redo, (c) Computes paste position - center of viewport using workspaceRef and transform (same pattern as pasteGroup), (d) Applies a paste offset counter (use a ref, e.g. pasteOffsetRef, that increments by 20 each paste and resets on new copy), (e) Generates new IDs: groups get `g-${Date.now()}-${idCounter}`, nodes get `idCounter.toString()`, images get `img-${Date.now()}-${random}`, edges get `e-${Date.now()}-${idCounter}`, (f) Remaps all references: node.groupId -> new group ID (only if the group was in the clipboard), edge.source/target -> new node IDs, group.parentGroupId -> new group ID (only if parent was in clipboard, otherwise null), (g) Sets workspaceId to activeTab on all new objects, (h) For 'cut' action: removes original nodes, groups, images, edges from source workspace (handles same-workspace and cross-workspace like existing pasteGroup does), (i) For 'copy' action: simply adds new objects via updateActiveWorkspace, (j) Updates setNextId with the final counter value, (k) Sets selectedNodeIds to all newly created node IDs + image IDs + group IDs (auto-select pasted objects), (l) Does NOT clear the localStorage clipboard (allows repeated paste with offset), (m) Only clears if action was 'cut' (single use for cut).",
+    "Step 6: Add a useRef for paste offset tracking: `const pasteOffsetRef = useRef(0);` near the other refs (around line 411). In copyMultiSelection and cutMultiSelection, reset it to 0. In pasteMultiSelection, use the current value as offset and increment by 20.",
+    "Step 7: Modify the keyboard handler useEffect (around line 1875). Change the Ctrl+C handler to check `selectedNodeIds.length > 1` FIRST (before focusedGroupId/focusedNodeId), and call copyMultiSelection(selectedNodeIds). Similarly for Ctrl+X, check selectedNodeIds.length > 1 first and call cutMultiSelection(selectedNodeIds). For Ctrl+V, check localStorage for 'nexus-clipboard-multi' first (highest priority), then 'nexus-clipboard-group', then 'nexus-clipboard'.",
+    "Step 8: Add the new functions to the useEffect dependency array for the keyboard handler: copyMultiSelection, cutMultiSelection, pasteMultiSelection.",
+    "Step 9: Ensure that when `selectedNodeIds.length === 1`, the existing single-item copy behavior still works (fallback to focusedNodeId/focusedGroupId logic or use the single selected ID if it matches a node/group)."
+  ],
+  "acceptance_criteria": [
+    "npm run build succeeds without errors",
+    "Ctrl+C with multiple items selected stores a 'nexus-clipboard-multi' entry in localStorage containing nodes, images, groups, and edges with relative positions",
+    "Ctrl+V with multi clipboard data creates new objects with fresh IDs and preserved relative layout",
+    "Edges between copied nodes are preserved with remapped IDs; edges to non-copied nodes are excluded",
+    "Groups and nested groups maintain their hierarchy after paste",
+    "Images are duplicated as objects referencing the same URL (no file duplication)",
+    "Ctrl+X copies then removes originals from the workspace",
+    "Repeated Ctrl+V applies +20px offset each time",
+    "Pasted objects are auto-selected (setSelectedNodeIds contains all new IDs)",
+    "Single takeSnapshot() call means undo removes entire paste, redo restores it",
+    "Existing single-node and single-group copy/paste still work when only one item is focused",
+    "The keyboard handler prioritizes multi-selection over single focused node/group"
+  ],
+  "verification": [
+    "Run `npm run build` in /projects/sandbox/Upsworth-mind and confirm exit code 0 with no errors"
+  ],
+  "blocked_reason": null,
+  "findings": "Build succeeds cleanly. No test framework exists so verification is npm run build only. The implementation adds ~348 lines to App.jsx including three useCallback functions (copyMultiSelection, cutMultiSelection, pasteMultiSelection) and modifies the keyboard handler useEffect. The pasteOffsetRef was added near the other refs. The existing single-node and single-group clipboard functions remain unchanged - the keyboard handler falls through to them when selectedNodeIds.length <= 1. Added isContentEditable check to keyboard handler to avoid interfering with contenteditable elements."
+}

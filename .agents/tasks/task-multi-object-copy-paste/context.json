@@ -1,0 +1,18 @@
+{
+  "project_type": "React SPA (Vite + React 18 + Tailwind CSS) - canvas/workspace application",
+  "language": "JavaScript (JSX)",
+  "build_system": "Vite via npm scripts",
+  "test_framework": "No test framework configured - no test files exist",
+  "build_command": "npm run build",
+  "test_command": null,
+  "verification_instructions": "Run `npm run build` to confirm no compilation errors. Manual verification by running `npm run dev` and testing copy/paste behavior.",
+  "snapshot_or_generated_files": null,
+  "setup_instructions": "cd /projects/sandbox/Upsworth-mind && npm install",
+  "environment_constraints": "No test framework. Validation is via successful Vite build (npm run build). No Docker.",
+  "contribution_requirements": "Work on a feature branch, not main.",
+  "key_patterns": "All logic is in src/App.jsx (7396 lines). Key patterns: useCallback for functions, localStorage for clipboard, updateActiveWorkspace(updater) for state changes, takeSnapshot() before mutations for undo/redo, computeLayout(groups, nodes) after node/group changes, setNextId(counter) after ID generation, selectedNodeIds array holds IDs of nodes/images/groups.",
+  "relevant_files": [
+    "src/App.jsx"
+  ],
+  "directory_structure": "src/App.jsx - monolithic main component with all canvas logic. src/MiniMap.jsx, src/CardEditorPanel.jsx, src/FullTaskManager.jsx, src/PinPanel.jsx - auxiliary panels. src/persistenceService.js, src/imageStorageService.js, src/firebase.js - services."
+}
