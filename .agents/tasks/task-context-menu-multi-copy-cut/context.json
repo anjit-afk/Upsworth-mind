@@ -1,0 +1,18 @@
+{
+  "project_type": "React SPA with Vite",
+  "language": "JavaScript (JSX)",
+  "build_system": "Vite via npm scripts",
+  "test_framework": "None (no test framework configured)",
+  "build_command": "npm run build",
+  "test_command": null,
+  "verification_instructions": "Run `npm run build` to verify the project builds without errors after changes",
+  "snapshot_or_generated_files": null,
+  "setup_instructions": "npm install",
+  "environment_constraints": "No test suite exists. Verification is via successful build only.",
+  "contribution_requirements": null,
+  "key_patterns": "Single file app (src/App.jsx ~7748 lines). State management via React useState/useCallback hooks. Clipboard uses localStorage with keys: 'nexus-clipboard' (single node), 'nexus-clipboard-group' (single group), 'nexus-clipboard-multi' (multi-selection). Keyboard shortcuts check selectedNodeIds.length > 0 to decide whether to call multi-selection functions or single-object functions. Context menus are rendered inline in JSX as positioned divs.",
+  "relevant_files": [
+    "src/App.jsx"
+  ],
+  "directory_structure": "Single-page app: src/App.jsx contains all logic, components rendered inline. No separate component files for context menus."
+}

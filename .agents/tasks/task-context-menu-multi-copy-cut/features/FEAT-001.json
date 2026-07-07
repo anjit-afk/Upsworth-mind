@@ -1,0 +1,24 @@
+{
+  "id": "FEAT-001",
+  "type": "fix",
+  "description": "Update right-click context menu Copy and Cut actions for both node and group context menus to detect multi-selection and use copyMultiSelection/cutMultiSelection when selectedNodeIds has items, matching the keyboard shortcut behavior.",
+  "status": "completed",
+  "steps": [
+    "In src/App.jsx at line 7003, modify the node context menu 'Copy Node' button's onClick handler: if selectedNodeIds.length > 0 and selectedNodeIds includes nodeContextMenu.nodeId, call copyMultiSelection(selectedNodeIds) instead of copyNode(nodeContextMenu.nodeId). Otherwise keep the existing single-node behavior.",
+    "In src/App.jsx at line 7006, modify the node context menu 'Cut Node' button's onClick handler: if selectedNodeIds.length > 0 and selectedNodeIds includes nodeContextMenu.nodeId, call cutMultiSelection(selectedNodeIds) instead of cutNode(nodeContextMenu.nodeId). Otherwise keep the existing single-node behavior.",
+    "In src/App.jsx at line 7079, modify the group context menu 'Copy Group' button's onClick handler: if selectedNodeIds.length > 0 and selectedNodeIds includes groupContextMenu.groupId, call copyMultiSelection(selectedNodeIds) instead of copyGroup(groupContextMenu.groupId). Otherwise keep the existing single-group behavior.",
+    "In src/App.jsx at line 7082, modify the group context menu 'Cut Group' button's onClick handler: if selectedNodeIds.length > 0 and selectedNodeIds includes groupContextMenu.groupId, call cutMultiSelection(selectedNodeIds) instead of cutGroup(groupContextMenu.groupId). Otherwise keep the existing single-group behavior.",
+    "Update button labels to indicate multi-selection when active (e.g., 'Copy Selection' / 'Cut Selection' when multiple items selected, vs 'Copy Node' / 'Cut Node' for single)."
+  ],
+  "acceptance_criteria": [
+    "When multiple objects are selected and user right-clicks on one of them, clicking Copy uses copyMultiSelection(selectedNodeIds) to copy all selected objects",
+    "When multiple objects are selected and user right-clicks on one of them, clicking Cut uses cutMultiSelection(selectedNodeIds) to cut all selected objects",
+    "When only one object is selected or the right-clicked object is not part of the selection, the existing single-object copyNode/cutNode or copyGroup/cutGroup behavior is preserved",
+    "npm run build succeeds without errors"
+  ],
+  "verification": [
+    "Run `npm run build` in /projects/sandbox/Upsworth-mind and confirm it completes successfully with no errors"
+  ],
+  "blocked_reason": null,
+  "findings": "Implementation completed successfully. Used selectedNodeIds.length > 1 as the threshold (not > 0) to ensure single-item selections still use single-object behavior. Build passes cleanly. No test framework to run."
+}
