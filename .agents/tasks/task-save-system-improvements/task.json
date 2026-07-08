@@ -1,0 +1,7 @@
+{
+  "task_id": "task-save-system-improvements",
+  "task_description": "Implement save system improvements: immediate local saves, 3-second debounced server saves, force-save before canvas switching, manual server sync button, and export filename with date+time",
+  "status": "in_progress",
+  "feature_order": ["FEAT-001"],
+  "blocked_reason": null
+}

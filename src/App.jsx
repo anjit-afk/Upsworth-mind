@@ -31,7 +31,10 @@ import {
   loadProjectMeta,
   loadAllProjectIds,
   generateId,
-  createDebouncedSaver,
+  createDebouncedServerSaver,
+  registerServerSaver,
+  flushPendingServerSaves,
+  manualServerSync,
   hydrateProject,
   enrichProjectWithLocalMetadata,
   saveWorkspaceToFirestore,
@@ -448,10 +451,17 @@ export default function WorkflowApp() {
   const toggleEditingStateRef = useRef(null);
   const pasteOffsetRef = useRef(0);
 
-  // --- Stable debounced saver instances (created once, reused across re-renders) ---
-  const debouncedWorkspaceSaverRef = useRef(createDebouncedSaver(300));
-  const debouncedTaskSaverRef = useRef(createDebouncedSaver(500));
-  const debouncedMetaSaverRef = useRef(createDebouncedSaver(200));
+  // --- Debounced SERVER savers (3-second delay, flushable before canvas switch) ---
+  const serverWorkspaceSaverRef = useRef(createDebouncedServerSaver(3000));
+  const serverTaskSaverRef = useRef(createDebouncedServerSaver(3000));
+  const serverMetaSaverRef = useRef(createDebouncedServerSaver(3000));
+
+  // Register server savers for global flush
+  useEffect(() => {
+    registerServerSaver(serverWorkspaceSaverRef.current);
+    registerServerSaver(serverTaskSaverRef.current);
+    registerServerSaver(serverMetaSaverRef.current);
+  }, []);
 
   // --- Refs for tracking previous values to avoid redundant saves ---
   const prevWorkspacesRef = useRef(null);
@@ -1229,148 +1239,182 @@ export default function WorkflowApp() {
     projectsRef.current = projects;
   }, [projects]);
 
-  // --- Three independent debounced autosave useEffects ---
-  // (a) Workspace autosave (300ms): watches [workspaces, activeTab]
-  // NOTE (stale closure risk): The cleanup cancels the debounced callback when activeProjectId
-  // changes, and the eager meta commit below only fires when activeProjectId actually changes
-  // (guarded by prevActiveProjectIdRef). switchProject/cycleToProject explicitly persist the old
-  // project before switching, so the stale closure race is mitigated. Any new code path that
-  // changes activeProjectId must also pre-persist the old project to avoid data loss.
+  // --- Three independent autosave useEffects (REFACTORED) ---
+  // Each effect now:
+  //   (a) Immediately saves to localStorage on every state change (no debounce)
+  //   (b) Schedules a 3-second debounced Firestore save via serverSaver refs
+  //
+  // (a) Workspace autosave: watches [workspaces, activeTab]
+  // NOTE (stale closure risk): switchProject/cycleToProject explicitly persist the old
+  // project before switching, so the stale closure race is mitigated.
   useEffect(() => {
     if (!initialized || !activeProjectId) return;
     if (isPreviewMode) return; // No saves in Preview Mode
-    debouncedWorkspaceSaverRef.current(() => {
-      const currentWorkspaces = workspaces;
-      const prevWorkspaces = prevWorkspacesRef.current;
-      const projMeta = loadProjectMeta(activeProjectId);
-      // Save only workspaces whose reference changed (or all if no previous state)
-      let anyChanged = false;
-      for (const ws of currentWorkspaces) {
-        const prevWs = prevWorkspaces ? prevWorkspaces.find(pw => pw.id === ws.id) : null;
-        if (prevWs === ws && prevWorkspaces) continue; // reference unchanged, skip
-        anyChanged = true;
-        const wsData = {
-          id: ws.id,
-          name: ws.name || 'Workspace',
-          nodes: ws.nodes || [],
-          edges: ws.edges || [],
-          groups: ws.groups || [],
-          pins: ws.pins || [],
-          // Strip blob: URLs from images before persisting (they are session-only)
-          images: (ws.images || []).map(im => {
-            const isBlobUrl = im.url && im.url.startsWith('blob:');
-            if (isBlobUrl && im.src) {
-              // Has base64 fallback - strip the blob URL, keep src
-              const { url, ...rest } = im;
-              return rest;
-            }
-            if (isBlobUrl && !im.src) {
-              // Blob URL without fallback (shouldn't happen, but guard against it)
-              return { ...im, url: undefined };
-            }
-            return im;
-          }),
-          lastModified: Date.now()
-        };
-        saveWorkspaceToLocal(activeProjectId, ws.id, wsData);
-        // Fire-and-forget Firestore save
-        if (isFirebaseConfigured()) {
-          saveWorkspaceToFirestore(activeProjectId, ws.id, wsData).catch(() => {});
-        }
-      }
-      // Update project metadata with activeTab and workspaceIds
-      if (projMeta && anyChanged) {
-        const updatedMeta = { ...projMeta, activeTab, workspaceIds: currentWorkspaces.map(ws => ws.id), lastModified: Date.now() };
-        saveProjectMeta(activeProjectId, updatedMeta);
-        if (isFirebaseConfigured()) {
-          saveProjectToFirestore(activeProjectId, updatedMeta)
-            .then((success) => setSyncStatus(success ? 'synced' : 'error'))
-            .catch(() => setSyncStatus('error'));
-        }
-      }
-      // Update in-memory projects
-      if (anyChanged) {
-        setProjects(prev => prev.map(p => p.id === activeProjectId
-          ? { ...p, workspaces: currentWorkspaces, activeTab, lastModified: Date.now() }
-          : p
-        ));
-      }
-      // Persist meta/userMeta inside the debounced closure to avoid per-keystroke Firestore writes
-      const meta = loadMeta();
-      if (meta) {
-        saveMeta({ ...meta, activeProjectId });
-      }
-      if (isFirebaseConfigured()) {
+
+    // --- IMMEDIATE localStorage save ---
+    const currentWorkspaces = workspaces;
+    const prevWorkspaces = prevWorkspacesRef.current;
+    const projMeta = loadProjectMeta(activeProjectId);
+    let anyChanged = false;
+    for (const ws of currentWorkspaces) {
+      const prevWs = prevWorkspaces ? prevWorkspaces.find(pw => pw.id === ws.id) : null;
+      if (prevWs === ws && prevWorkspaces) continue; // reference unchanged, skip
+      anyChanged = true;
+      const wsData = {
+        id: ws.id,
+        name: ws.name || 'Workspace',
+        nodes: ws.nodes || [],
+        edges: ws.edges || [],
+        groups: ws.groups || [],
+        pins: ws.pins || [],
+        images: (ws.images || []).map(im => {
+          const isBlobUrl = im.url && im.url.startsWith('blob:');
+          if (isBlobUrl && im.src) {
+            const { url, ...rest } = im;
+            return rest;
+          }
+          if (isBlobUrl && !im.src) {
+            return { ...im, url: undefined };
+          }
+          return im;
+        }),
+        lastModified: Date.now()
+      };
+      saveWorkspaceToLocal(activeProjectId, ws.id, wsData);
+    }
+    if (projMeta && anyChanged) {
+      const updatedMeta = { ...projMeta, activeTab, workspaceIds: currentWorkspaces.map(ws => ws.id), lastModified: Date.now() };
+      saveProjectMeta(activeProjectId, updatedMeta);
+    }
+    if (anyChanged) {
+      setProjects(prev => prev.map(p => p.id === activeProjectId
+        ? { ...p, workspaces: currentWorkspaces, activeTab, lastModified: Date.now() }
+        : p
+      ));
+    }
+    const meta = loadMeta();
+    if (meta) {
+      saveMeta({ ...meta, activeProjectId });
+    }
+    prevWorkspacesRef.current = currentWorkspaces;
+
+    // --- DEBOUNCED (3s) Firestore save ---
+    if (isFirebaseConfigured() && anyChanged) {
+      serverWorkspaceSaverRef.current.schedule(() => {
         setSyncStatus('syncing');
-        saveUserMeta({ activeProjectId, defaultProjectId }).catch(() => {});
-      }
-      // Update previous workspaces ref after successful save
-      prevWorkspacesRef.current = currentWorkspaces;
-      if (!isFirebaseConfigured()) setSyncStatus('synced');
-    });
+        const projMetaForServer = loadProjectMeta(activeProjectId);
+        const wsPromises = [];
+        for (const ws of currentWorkspaces) {
+          const wsData = {
+            id: ws.id,
+            name: ws.name || 'Workspace',
+            nodes: ws.nodes || [],
+            edges: ws.edges || [],
+            groups: ws.groups || [],
+            pins: ws.pins || [],
+            images: (ws.images || []).map(im => {
+              const isBlobUrl = im.url && im.url.startsWith('blob:');
+              if (isBlobUrl && im.src) {
+                const { url, ...rest } = im;
+                return rest;
+              }
+              if (isBlobUrl && !im.src) {
+                return { ...im, url: undefined };
+              }
+              return im;
+            }),
+            lastModified: Date.now()
+          };
+          wsPromises.push(saveWorkspaceToFirestore(activeProjectId, ws.id, wsData));
+        }
+        const metaPromise = projMetaForServer
+          ? saveProjectToFirestore(activeProjectId, { ...projMetaForServer, activeTab, workspaceIds: currentWorkspaces.map(ws => ws.id), lastModified: Date.now() })
+          : Promise.resolve(true);
+        const userMetaPromise = saveUserMeta({ activeProjectId, defaultProjectId });
+        return Promise.all([...wsPromises, metaPromise, userMetaPromise])
+          .then(results => {
+            const allOk = results.every(r => r !== false);
+            setSyncStatus(allOk ? 'synced' : 'error');
+          })
+          .catch(() => setSyncStatus('error'));
+      });
+    }
+    if (!isFirebaseConfigured() && anyChanged) setSyncStatus('synced');
+
     // Track activeProjectId changes - reset workspace tracking on project switch
     if (prevActiveProjectIdRef.current !== activeProjectId) {
       prevWorkspacesRef.current = null; // force full save on project switch
       prevActiveProjectIdRef.current = activeProjectId;
     }
-    return () => debouncedWorkspaceSaverRef.current.cancel();
+    return () => serverWorkspaceSaverRef.current.cancel();
   }, [workspaces, activeTab, initialized, activeProjectId]);
 
-  // (b) Task autosave (500ms): watches [tasks, taskGroups]
+  // (b) Task autosave: watches [tasks, taskGroups]
   useEffect(() => {
     if (!initialized || !activeProjectId) return;
     if (isPreviewMode) return; // No saves in Preview Mode
-    debouncedTaskSaverRef.current(() => {
-      const tasksData = { tasks, taskGroups };
-      saveTasks(activeProjectId, tasksData);
-      // Update lastModified on project metadata
-      const projMeta = loadProjectMeta(activeProjectId);
-      if (projMeta) {
-        const updatedMeta = { ...projMeta, lastModified: Date.now() };
-        saveProjectMeta(activeProjectId, updatedMeta);
-        if (isFirebaseConfigured()) {
-          saveProjectToFirestore(activeProjectId, updatedMeta).catch(() => {});
-        }
-      }
-      // Fire-and-forget Firestore save
-      if (isFirebaseConfigured()) {
+
+    // --- IMMEDIATE localStorage save ---
+    const tasksData = { tasks, taskGroups };
+    saveTasks(activeProjectId, tasksData);
+    const projMeta = loadProjectMeta(activeProjectId);
+    if (projMeta) {
+      const updatedMeta = { ...projMeta, lastModified: Date.now() };
+      saveProjectMeta(activeProjectId, updatedMeta);
+    }
+    setProjects(prev => prev.map(p => p.id === activeProjectId
+      ? { ...p, tasks, taskGroups, lastModified: Date.now() }
+      : p
+    ));
+
+    // --- DEBOUNCED (3s) Firestore save ---
+    if (isFirebaseConfigured()) {
+      serverTaskSaverRef.current.schedule(() => {
         setSyncStatus('syncing');
-        saveTasksToFirestore(activeProjectId, tasksData)
-          .then((success) => setSyncStatus(success ? 'synced' : 'error'))
+        const projMetaForServer = loadProjectMeta(activeProjectId);
+        const taskPromise = saveTasksToFirestore(activeProjectId, tasksData);
+        const metaPromise = projMetaForServer
+          ? saveProjectToFirestore(activeProjectId, { ...projMetaForServer, lastModified: Date.now() })
+          : Promise.resolve(true);
+        return Promise.all([taskPromise, metaPromise])
+          .then(results => {
+            const allOk = results.every(r => r !== false);
+            setSyncStatus(allOk ? 'synced' : 'error');
+          })
           .catch(() => setSyncStatus('error'));
-      }
-      // Update in-memory projects
-      setProjects(prev => prev.map(p => p.id === activeProjectId
-        ? { ...p, tasks, taskGroups, lastModified: Date.now() }
-        : p
-      ));
-    });
-    return () => debouncedTaskSaverRef.current.cancel();
+      });
+    }
+    return () => serverTaskSaverRef.current.cancel();
   }, [tasks, taskGroups, initialized, activeProjectId]);
 
-  // (c) Metadata autosave (200ms): watches [nextId, reminders]
+  // (c) Metadata autosave: watches [nextId, reminders, pinGroups]
   useEffect(() => {
     if (!initialized || !activeProjectId) return;
     if (isPreviewMode) return; // No saves in Preview Mode
-    debouncedMetaSaverRef.current(() => {
-      const projMeta = loadProjectMeta(activeProjectId);
-      if (projMeta) {
-        const updatedMeta = { ...projMeta, nextId, reminders, pinGroups, lastModified: Date.now() };
-        saveProjectMeta(activeProjectId, updatedMeta);
-        if (isFirebaseConfigured()) {
-          setSyncStatus('syncing');
-          saveProjectToFirestore(activeProjectId, updatedMeta)
-            .then((success) => setSyncStatus(success ? 'synced' : 'error'))
-            .catch(() => setSyncStatus('error'));
-        }
-      }
-      // Update in-memory projects
-      setProjects(prev => prev.map(p => p.id === activeProjectId
-        ? { ...p, nextId, reminders, pinGroups, lastModified: Date.now() }
-        : p
-      ));
-    });
-    return () => debouncedMetaSaverRef.current.cancel();
+
+    // --- IMMEDIATE localStorage save ---
+    const projMeta = loadProjectMeta(activeProjectId);
+    if (projMeta) {
+      const updatedMeta = { ...projMeta, nextId, reminders, pinGroups, lastModified: Date.now() };
+      saveProjectMeta(activeProjectId, updatedMeta);
+    }
+    setProjects(prev => prev.map(p => p.id === activeProjectId
+      ? { ...p, nextId, reminders, pinGroups, lastModified: Date.now() }
+      : p
+    ));
+
+    // --- DEBOUNCED (3s) Firestore save ---
+    if (isFirebaseConfigured()) {
+      serverMetaSaverRef.current.schedule(() => {
+        setSyncStatus('syncing');
+        const projMetaForServer = loadProjectMeta(activeProjectId);
+        if (!projMetaForServer) return Promise.resolve();
+        return saveProjectToFirestore(activeProjectId, { ...projMetaForServer, nextId, reminders, pinGroups, lastModified: Date.now() })
+          .then((success) => setSyncStatus(success ? 'synced' : 'error'))
+          .catch(() => setSyncStatus('error'));
+      });
+    }
+    return () => serverMetaSaverRef.current.cancel();
   }, [nextId, reminders, pinGroups, initialized, activeProjectId]);
 
   // Password save effect
@@ -1526,10 +1570,10 @@ export default function WorkflowApp() {
         setOpenLinkPicker(null);
         setSelectedNodeIds([]);
         setMobileSheet(null);
-        // Cancel any pending debounced saves to prevent writes in Preview Mode
-        debouncedWorkspaceSaverRef.current.cancel();
-        debouncedTaskSaverRef.current.cancel();
-        debouncedMetaSaverRef.current.cancel();
+        // Cancel any pending debounced server saves to prevent writes in Preview Mode
+        serverWorkspaceSaverRef.current.cancel();
+        serverTaskSaverRef.current.cancel();
+        serverMetaSaverRef.current.cancel();
         return true;
       } else {
         return false;
@@ -3484,6 +3528,66 @@ export default function WorkflowApp() {
     setProjectError('');
   };
 
+  // --- Canvas Switch Handler (force-saves before switching) ---
+  const handleCanvasSwitch = useCallback(async (targetWorkspaceId) => {
+    if (targetWorkspaceId === activeTab) return;
+
+    // 1. Immediately save current workspace to localStorage (already done by the effect,
+    //    but ensure latest state is persisted right now)
+    for (const ws of workspaces) {
+      const wsData = {
+        id: ws.id,
+        name: ws.name || 'Workspace',
+        nodes: ws.nodes || [],
+        edges: ws.edges || [],
+        groups: ws.groups || [],
+        pins: ws.pins || [],
+        images: (ws.images || []).map(im => {
+          const isBlobUrl = im.url && im.url.startsWith('blob:');
+          if (isBlobUrl && im.src) {
+            const { url, ...rest } = im;
+            return rest;
+          }
+          if (isBlobUrl && !im.src) {
+            return { ...im, url: undefined };
+          }
+          return im;
+        }),
+        lastModified: Date.now()
+      };
+      saveWorkspaceToLocal(activeProjectId, ws.id, wsData);
+    }
+
+    // 2. Flush pending Firestore debounce timers (await the server write)
+    if (isFirebaseConfigured()) {
+      setSyncStatus('syncing');
+      try {
+        await flushPendingServerSaves();
+        setSyncStatus('synced');
+      } catch {
+        setSyncStatus('error');
+      }
+    }
+
+    // 3. Switch to target workspace
+    setActiveTab(targetWorkspaceId);
+  }, [workspaces, activeTab, activeProjectId]);
+
+  // --- Manual Server Sync Handler ---
+  const handleManualServerSync = useCallback(async () => {
+    if (!isFirebaseConfigured() || !activeProjectId) return;
+    setSyncStatus('syncing');
+    try {
+      const success = await manualServerSync(
+        activeProjectId, workspaces, tasks, taskGroups,
+        activeTab, nextId, reminders, pinGroups
+      );
+      setSyncStatus(success ? 'synced' : 'error');
+    } catch {
+      setSyncStatus('error');
+    }
+  }, [activeProjectId, workspaces, tasks, taskGroups, activeTab, nextId, reminders, pinGroups]);
+
   // --- Import / Export ---
   const exportData = () => {
     if (import.meta.env.DEV) validateWorkspaces(workspaces, 'before exportData', tasks);
@@ -3492,7 +3596,13 @@ export default function WorkflowApp() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `thoughtflow-${new Date().toISOString().slice(0,10)}.json`;
+    // Use ProjectName_YYYY-MM-DD_HH-mm.json format
+    const activeProject = projects.find(p => p.id === activeProjectId);
+    const projectName = (activeProject?.name || 'Project').replace(/[^a-zA-Z0-9_\-]/g, '_').replace(/_+/g, '_');
+    const now = new Date();
+    const dateStr = now.toISOString().slice(0, 10);
+    const timeStr = `${String(now.getHours()).padStart(2, '0')}-${String(now.getMinutes()).padStart(2, '0')}`;
+    a.download = `${projectName}_${dateStr}_${timeStr}.json`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -5803,7 +5913,7 @@ export default function WorkflowApp() {
                   {workspaces.map(ws => (
                     <button
                       key={ws.id}
-                      onClick={() => { setActiveTab(ws.id); setShowWorkspaceDropdown(false); }}
+                      onClick={() => { handleCanvasSwitch(ws.id); setShowWorkspaceDropdown(false); }}
                       className={`w-full flex items-center px-4 py-2.5 text-sm font-medium transition-colors ${
                         activeTab === ws.id 
                           ? 'bg-indigo-50 text-indigo-700' 
@@ -6010,6 +6120,21 @@ export default function WorkflowApp() {
                     <ClipboardPaste className="w-4 h-4 mr-1.5" /> Partial
                   </button>
                 </div>
+                <button
+                  onClick={handleManualServerSync}
+                  disabled={syncStatus === 'syncing' || !isFirebaseConfigured()}
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition-all w-full border ${
+                    syncStatus === 'syncing'
+                      ? 'bg-blue-50 border-blue-300 text-blue-700 cursor-wait'
+                      : !isFirebaseConfigured()
+                        ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                        : 'hover:bg-green-50 border-slate-200 text-slate-600 hover:text-green-700 hover:border-green-300'
+                  }`}
+                  title={!isFirebaseConfigured() ? 'Cloud sync not configured' : 'Manually sync all data to server'}
+                >
+                  {syncStatus === 'syncing' ? <Loader className="w-4 h-4 animate-spin" /> : <Cloud className="w-4 h-4" />}
+                  {syncStatus === 'syncing' ? 'Syncing...' : 'Sync to Server'}
+                </button>
                 <div className="flex items-center bg-slate-100 rounded-xl p-1 gap-0.5">
                   <button
                     onClick={() => setViewMode('canvas')}
@@ -6070,7 +6195,7 @@ export default function WorkflowApp() {
                 {workspaces.map(ws => (
                   <div 
                     key={ws.id} 
-                    onClick={() => setActiveTab(ws.id)}
+                    onClick={() => handleCanvasSwitch(ws.id)}
                     className={`group flex items-center justify-between p-2 rounded-lg cursor-pointer transition-colors ${
                       activeTab === ws.id ? 'bg-indigo-50/80 text-indigo-900 font-semibold' : 'hover:bg-slate-50 text-slate-600'
                     }`}
@@ -6659,7 +6784,7 @@ export default function WorkflowApp() {
                   {/* Link Portal */}
                   {node.linkToTab && (
                     <button 
-                      onClick={() => { const target = workspaces.find(w => w.id === node.linkToTab); if (target) setActiveTab(target.id); }}
+                      onClick={() => { const target = workspaces.find(w => w.id === node.linkToTab); if (target) handleCanvasSwitch(target.id); }}
                       onPointerDown={(e) => { if (editMode) e.stopPropagation(); }}
                       className="flex items-center justify-between px-2 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold rounded-md border border-indigo-200/80 transition-all w-full mt-2"
                     >
