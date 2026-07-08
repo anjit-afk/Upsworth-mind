@@ -2,7 +2,7 @@
   "id": "FEAT-002",
   "type": "fix",
   "description": "Address code review issues: stale closure, unguarded setActiveTab, saver registry leak, duplicated blob-URL stripping, unnecessary useCallback dependency",
-  "status": "in_progress",
+  "status": "completed",
   "steps": [
     "Step 1 - Fix stale closure in debounced Firestore callback by reading from localStorage inside the callback",
     "Step 2 - Add flush-before-switch to deleteWorkspace and addWorkspace paths",
@@ -19,5 +19,6 @@
     "Blob-URL stripping logic is in a single helper function used by all save paths",
     "handleCanvasSwitch useCallback does not depend on activeTab"
   ],
-  "blocked_reason": null
+  "blocked_reason": null,
+  "findings": "All 5 review issues resolved. Build passes cleanly. The debounced callbacks now read from localStorage at fire-time (fixing stale closures). deleteWorkspace and addWorkspace are now async and flush before switching. The useEffect cleanup prevents saver registry growth. sanitizeWorkspaceImages is the single source of truth for blob-URL stripping. activeTabRef stabilizes the handleCanvasSwitch callback identity."
 }
