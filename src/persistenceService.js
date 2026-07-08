@@ -812,3 +812,168 @@ export function createDebouncedSaver(delayMs) {
 
   return debouncedSave;
 }
+
+// =============================================================================
+// DEBOUNCED SERVER SAVER (Separate from local saves)
+// =============================================================================
+
+/**
+ * Factory that creates a debounced server (Firestore) save function.
+ * Unlike createDebouncedSaver, this stores the latest save callback so it can
+ * be flushed immediately (e.g., before a canvas switch).
+ *
+ * @param {number} delayMs - Debounce delay in milliseconds (e.g., 3000)
+ * @returns {object} An object with { schedule, cancel, flush }
+ *   - schedule(saveCallback): Debounce the given async save callback
+ *   - cancel(): Cancel any pending debounce timer without executing
+ *   - flush(): Immediately execute the pending save callback (if any) and return its Promise
+ */
+export function createDebouncedServerSaver(delayMs) {
+  let timerId = null;
+  let pendingCallback = null;
+
+  function schedule(saveCallback) {
+    pendingCallback = saveCallback;
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+    timerId = setTimeout(() => {
+      timerId = null;
+      const cb = pendingCallback;
+      pendingCallback = null;
+      if (typeof cb === 'function') {
+        cb();
+      }
+    }, delayMs);
+  }
+
+  function cancel() {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    pendingCallback = null;
+  }
+
+  function flush() {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    const cb = pendingCallback;
+    pendingCallback = null;
+    if (typeof cb === 'function') {
+      return Promise.resolve(cb());
+    }
+    return Promise.resolve();
+  }
+
+  return { schedule, cancel, flush };
+}
+
+// =============================================================================
+// FLUSH ALL PENDING SERVER SAVES
+// =============================================================================
+
+// Registry of all active server savers so we can flush them all at once.
+const registeredServerSavers = [];
+
+/**
+ * Register a server saver instance so it can be flushed globally.
+ * @param {object} saver - A saver object returned by createDebouncedServerSaver
+ */
+export function registerServerSaver(saver) {
+  if (!registeredServerSavers.includes(saver)) {
+    registeredServerSavers.push(saver);
+  }
+}
+
+/**
+ * Immediately flush all registered debounced server savers.
+ * Returns a Promise that resolves when all pending Firestore writes complete.
+ * @returns {Promise<void>}
+ */
+export function flushPendingServerSaves() {
+  return Promise.all(registeredServerSavers.map(s => s.flush()));
+}
+
+/**
+ * Perform a full manual Firestore sync of the current project state.
+ * Saves project metadata, all workspaces, tasks, and userMeta to Firestore.
+ *
+ * @param {string} activeProjectId
+ * @param {Array} workspaces
+ * @param {Array} tasks
+ * @param {Array} taskGroups
+ * @param {string} activeTab
+ * @param {number} nextId
+ * @param {Array} reminders
+ * @param {Array} pinGroups
+ * @returns {Promise<boolean>} true if all saves succeeded, false if any failed
+ */
+export async function manualServerSync(activeProjectId, workspaces, tasks, taskGroups, activeTab, nextId, reminders, pinGroups) {
+  if (!isFirebaseConfigured() || !db || !activeProjectId) return false;
+
+  // First flush any pending debounced saves
+  await flushPendingServerSaves();
+
+  try {
+    const projMeta = loadProjectMeta(activeProjectId);
+    if (!projMeta) return false;
+
+    const updatedMeta = {
+      ...projMeta,
+      activeTab,
+      nextId,
+      reminders,
+      pinGroups,
+      workspaceIds: workspaces.map(ws => ws.id),
+      lastModified: Date.now()
+    };
+
+    // Save project metadata
+    const metaResult = await saveProjectToFirestore(activeProjectId, updatedMeta);
+    if (!metaResult) return false;
+
+    // Save all workspaces
+    for (const ws of workspaces) {
+      const wsData = {
+        id: ws.id,
+        name: ws.name || 'Workspace',
+        nodes: ws.nodes || [],
+        edges: ws.edges || [],
+        groups: ws.groups || [],
+        pins: ws.pins || [],
+        images: (ws.images || []).map(im => {
+          const isBlobUrl = im.url && im.url.startsWith('blob:');
+          if (isBlobUrl && im.src) {
+            const { url, ...rest } = im;
+            return rest;
+          }
+          if (isBlobUrl && !im.src) {
+            return { ...im, url: undefined };
+          }
+          return im;
+        }),
+        lastModified: Date.now()
+      };
+      const wsResult = await saveWorkspaceToFirestore(activeProjectId, ws.id, wsData);
+      if (!wsResult) return false;
+    }
+
+    // Save tasks
+    const tasksResult = await saveTasksToFirestore(activeProjectId, { tasks, taskGroups });
+    if (!tasksResult) return false;
+
+    // Save userMeta
+    await saveUserMeta({ activeProjectId });
+
+    // Also update localStorage with latest metadata
+    saveProjectMeta(activeProjectId, updatedMeta);
+
+    return true;
+  } catch (error) {
+    console.warn('[PersistenceService] manualServerSync failed:', error.message);
+    return false;
+  }
+}
