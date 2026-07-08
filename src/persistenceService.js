@@ -889,12 +889,50 @@ export function registerServerSaver(saver) {
 }
 
 /**
+ * Unregister a server saver instance (e.g., on component unmount).
+ * Prevents dead saver references from accumulating in the registry.
+ * @param {object} saver - A saver object to remove from the registry
+ */
+export function unregisterServerSaver(saver) {
+  const idx = registeredServerSavers.indexOf(saver);
+  if (idx !== -1) {
+    registeredServerSavers.splice(idx, 1);
+  }
+}
+
+/**
  * Immediately flush all registered debounced server savers.
  * Returns a Promise that resolves when all pending Firestore writes complete.
  * @returns {Promise<void>}
  */
 export function flushPendingServerSaves() {
   return Promise.all(registeredServerSavers.map(s => s.flush()));
+}
+
+/**
+ * Sanitize workspace images for persistence by stripping blob: URLs.
+ * Blob URLs are ephemeral (valid only in the current browser session) and must
+ * not be persisted to localStorage or Firestore.
+ *
+ * - If an image has a blob: URL and a `src` field (permanent URL), remove `url`.
+ * - If an image has a blob: URL but no `src`, set `url` to undefined.
+ * - Otherwise, keep the image unchanged.
+ *
+ * @param {Array} images - Array of image objects from a workspace
+ * @returns {Array} Sanitized images array safe for persistence
+ */
+export function sanitizeWorkspaceImages(images) {
+  return (images || []).map(im => {
+    const isBlobUrl = im.url && im.url.startsWith('blob:');
+    if (isBlobUrl && im.src) {
+      const { url, ...rest } = im;
+      return rest;
+    }
+    if (isBlobUrl && !im.src) {
+      return { ...im, url: undefined };
+    }
+    return im;
+  });
 }
 
 /**
@@ -944,17 +982,7 @@ export async function manualServerSync(activeProjectId, workspaces, tasks, taskG
         edges: ws.edges || [],
         groups: ws.groups || [],
         pins: ws.pins || [],
-        images: (ws.images || []).map(im => {
-          const isBlobUrl = im.url && im.url.startsWith('blob:');
-          if (isBlobUrl && im.src) {
-            const { url, ...rest } = im;
-            return rest;
-          }
-          if (isBlobUrl && !im.src) {
-            return { ...im, url: undefined };
-          }
-          return im;
-        }),
+        images: sanitizeWorkspaceImages(ws.images),
         lastModified: Date.now()
       };
       const wsResult = await saveWorkspaceToFirestore(activeProjectId, ws.id, wsData);
