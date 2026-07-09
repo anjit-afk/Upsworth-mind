@@ -2,7 +2,7 @@
   "id": "FEAT-005",
   "type": "fix",
   "description": "Address review issues: dirty flag recovery, reconciliation gate, spurious revision bumps, defaultProjectId closure ref",
-  "status": "in_progress",
+  "status": "completed",
   "steps": [
     "Issue 2: Make dirty flag drive recovery - on init, check for cm-dirty-flag before clearing it. If present, trigger a forced sync of local data to Firestore after init completes.",
     "Issue 4: Gate reconcileWorkspaceIds behind dirty flag or skip when workspaceIds already match subcollection - avoid 2 Firestore reads on every cold start.",
@@ -20,5 +20,5 @@
     "npm run build"
   ],
   "blocked_reason": null,
-  "findings": null
+  "findings": "All 4 priority issues addressed. Issue 2: dirty flag recovery via setTimeout + manualServerSync after init. Issue 4: reconciliation gated behind dirty flag check. Issue 6: _lastSyncedTimestamps map tracks successful writes; manualServerSync skips workspaces where lastModified <= lastSynced. Issue 7: loadMeta() called inside debounced callback to get fresh defaultProjectId. Build passes cleanly."
 }
