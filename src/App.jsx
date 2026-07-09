@@ -43,6 +43,8 @@ import {
   deleteWorkspaceFromFirestore,
   deleteProjectFromFirestore,
   removeWorkspaceLocal,
+  addWorkspaceIdToFirestore,
+  removeWorkspaceIdFromFirestore,
   saveTasksToFirestore,
   saveProjectToFirestore,
   loadProjectFromFirestore,
@@ -413,7 +415,7 @@ export default function WorkflowApp() {
   const [activeTab, setActiveTab] = useState('');
   const [nextId, setNextId] = useState(10);
   const [initialized, setInitialized] = useState(false);
-  const [syncStatus, setSyncStatus] = useState('offline'); // 'synced', 'syncing', 'error', 'offline'
+  const [syncStatus, setSyncStatus] = useState('offline'); // 'synced', 'syncing', 'error', 'local-only', 'offline'
   const workspaceRef = useRef(null);
 
   // --- UI Layout Panels ---
@@ -480,6 +482,10 @@ export default function WorkflowApp() {
   const prevActiveProjectIdRef = useRef(null);
   // Guard: skip Firestore write-back on the first autosave run after init loads data
   const justInitializedRef = useRef(false);
+  // Guard: prevent autosave from uploading stale data if Firestore initial load failed
+  const firestoreLoadSucceededRef = useRef(false);
+  // Ref to track activeProjectId without stale closures in debounced callbacks
+  const activeProjectIdRef = useRef(null);
 
   // --- History (Undo/Redo) States ---
   const pastRef = useRef([]);
@@ -866,6 +872,7 @@ export default function WorkflowApp() {
           loadedProjects = firestoreProjects;
           loadedActiveId = firestoreActiveId;
           loadedDefaultId = firestoreDefaultId;
+          firestoreLoadSucceededRef.current = true;
 
           // === Local-only metadata enrichment ===
           // Firestore objects intentionally lack local-only fields (e.g. password).
@@ -903,6 +910,12 @@ export default function WorkflowApp() {
               loadedDefaultId = meta.defaultProjectId || meta.activeProjectId;
             }
           }
+        }
+
+        // If Firebase is configured but Firestore load failed, and localStorage has data,
+        // set sync status to 'local-only' to indicate degraded state
+        if (isFirebaseConfigured() && !firestoreLoadSucceededRef.current && loadedProjects) {
+          setSyncStatus('local-only');
         }
 
         if (loadedProjects && loadedProjects.length > 0) {
@@ -1122,6 +1135,11 @@ export default function WorkflowApp() {
   useEffect(() => {
     stateRef.current = { workspaces, activeTab, nextId };
   }, [workspaces, activeTab, nextId]);
+
+  // Keep activeProjectIdRef in sync for debounced callbacks (avoids stale closures)
+  useEffect(() => {
+    activeProjectIdRef.current = activeProjectId;
+  }, [activeProjectId]);
 
   // --- Retry Queue: process on init and on 'online' event ---
   useEffect(() => {
@@ -1396,22 +1414,23 @@ export default function WorkflowApp() {
     // Read from localStorage inside the callback to avoid stale closure issues.
     // By the time this callback fires, localStorage already has the latest state
     // (written synchronously above), so we always upload the freshest data.
-    if (isFirebaseConfigured() && anyChanged) {
+    if (isFirebaseConfigured() && anyChanged && firestoreLoadSucceededRef.current) {
       serverWorkspaceSaverRef.current.schedule(() => {
+        const currentProjectId = activeProjectIdRef.current;
         setSyncStatus('syncing');
-        const freshProjMeta = loadProjectMeta(activeProjectId);
+        const freshProjMeta = loadProjectMeta(currentProjectId);
         const wsIds = freshProjMeta?.workspaceIds || [];
         const wsPromises = [];
         for (const wsId of wsIds) {
-          const wsData = loadWorkspaceFromLocal(activeProjectId, wsId);
+          const wsData = loadWorkspaceFromLocal(currentProjectId, wsId);
           if (wsData) {
-            wsPromises.push(saveWorkspaceToFirestore(activeProjectId, wsId, wsData));
+            wsPromises.push(saveWorkspaceToFirestore(currentProjectId, wsId, wsData));
           }
         }
         const metaPromise = freshProjMeta
-          ? saveProjectToFirestore(activeProjectId, { ...freshProjMeta, lastModified: Date.now() })
+          ? saveProjectToFirestore(currentProjectId, { ...freshProjMeta, lastModified: Date.now() })
           : Promise.resolve(true);
-        const userMetaPromise = saveUserMeta({ activeProjectId, defaultProjectId });
+        const userMetaPromise = saveUserMeta({ activeProjectId: currentProjectId, defaultProjectId });
         return Promise.all([...wsPromises, metaPromise, userMetaPromise])
           .then(results => {
             const allOk = results.every(r => r !== false);
@@ -1449,15 +1468,16 @@ export default function WorkflowApp() {
     ));
 
     // --- DEBOUNCED (3s) Firestore save ---
-    if (isFirebaseConfigured()) {
+    if (isFirebaseConfigured() && firestoreLoadSucceededRef.current) {
       serverTaskSaverRef.current.schedule(() => {
+        const currentProjectId = activeProjectIdRef.current;
         setSyncStatus('syncing');
-        const projMetaForServer = loadProjectMeta(activeProjectId);
+        const projMetaForServer = loadProjectMeta(currentProjectId);
         // Read fresh tasks from localStorage to avoid stale closure
-        const freshTasksData = loadTasks(activeProjectId) || { tasks: [], taskGroups: [] };
-        const taskPromise = saveTasksToFirestore(activeProjectId, freshTasksData);
+        const freshTasksData = loadTasks(currentProjectId) || { tasks: [], taskGroups: [] };
+        const taskPromise = saveTasksToFirestore(currentProjectId, freshTasksData);
         const metaPromise = projMetaForServer
-          ? saveProjectToFirestore(activeProjectId, { ...projMetaForServer, lastModified: Date.now() })
+          ? saveProjectToFirestore(currentProjectId, { ...projMetaForServer, lastModified: Date.now() })
           : Promise.resolve(true);
         return Promise.all([taskPromise, metaPromise])
           .then(results => {
@@ -1487,13 +1507,14 @@ export default function WorkflowApp() {
     ));
 
     // --- DEBOUNCED (3s) Firestore save ---
-    if (isFirebaseConfigured()) {
+    if (isFirebaseConfigured() && firestoreLoadSucceededRef.current) {
       serverMetaSaverRef.current.schedule(() => {
+        const currentProjectId = activeProjectIdRef.current;
         setSyncStatus('syncing');
         // Read fresh metadata from localStorage to avoid stale closure
-        const projMetaForServer = loadProjectMeta(activeProjectId);
+        const projMetaForServer = loadProjectMeta(currentProjectId);
         if (!projMetaForServer) return Promise.resolve();
-        return saveProjectToFirestore(activeProjectId, { ...projMetaForServer, lastModified: Date.now() })
+        return saveProjectToFirestore(currentProjectId, { ...projMetaForServer, lastModified: Date.now() })
           .then((success) => setSyncStatus(success ? 'synced' : 'error'))
           .catch(() => setSyncStatus('error'));
       });
@@ -2834,7 +2855,7 @@ export default function WorkflowApp() {
     if (projMeta) {
       const updatedIds = [...(projMeta.workspaceIds || []), newId];
       saveProjectMeta(activeProjectId, { ...projMeta, workspaceIds: updatedIds });
-      if (isFirebaseConfigured()) saveProjectToFirestore(activeProjectId, { ...projMeta, workspaceIds: updatedIds }).catch(() => {});
+      if (isFirebaseConfigured()) addWorkspaceIdToFirestore(activeProjectId, newId).catch(() => {});
     }
     if (isFirebaseConfigured()) saveWorkspaceToFirestore(activeProjectId, newId, { id: newId, name: `Map Phase ${workspaces.length + 1}`, nodes: [], edges: [], groups: [], pins: [], images: [], lastModified: Date.now() }).catch(() => {});
   };
@@ -2876,8 +2897,14 @@ export default function WorkflowApp() {
 
     // Remove from localStorage and Firestore
     removeWorkspaceLocal(activeProjectId, id);
+    const projMeta = loadProjectMeta(activeProjectId);
+    if (projMeta) {
+      const updatedIds = (projMeta.workspaceIds || []).filter(wsId => wsId !== id);
+      saveProjectMeta(activeProjectId, { ...projMeta, workspaceIds: updatedIds });
+    }
     if (isFirebaseConfigured()) {
       deleteWorkspaceFromFirestore(activeProjectId, id).catch(() => {});
+      removeWorkspaceIdFromFirestore(activeProjectId, id).catch(() => {});
     }
 
     setWorkspaces(prev => prev.filter(w => w.id !== id));
@@ -6063,15 +6090,16 @@ export default function WorkflowApp() {
         <div className="relative flex items-center gap-0.5 sm:gap-1 shrink-0">
           {/* Firebase Sync Status Indicator */}
           <div
-            className={`p-1.5 rounded-lg shrink-0 ${syncStatus === 'error' ? 'cursor-pointer hover:bg-red-50' : ''}`}
+            className={`p-1.5 rounded-lg shrink-0 ${(syncStatus === 'error' || syncStatus === 'local-only') ? 'cursor-pointer hover:bg-red-50' : ''}`}
             title={
               syncStatus === 'synced' ? 'All changes saved to cloud - your data is backed up' :
               syncStatus === 'syncing' ? 'Saving your changes to the cloud...' :
               syncStatus === 'error' ? 'Could not save to cloud - click here to try again' :
+              syncStatus === 'local-only' ? 'Cloud load failed - saving locally only. Click to retry sync.' :
               'Cloud sync is not active - your data is saved locally on this device'
             }
             onClick={() => {
-              if (syncStatus === 'error' && isFirebaseConfigured()) {
+              if ((syncStatus === 'error' || syncStatus === 'local-only') && isFirebaseConfigured()) {
                 setSyncStatus('syncing');
                 // Sync current project state to Firestore
                 const projMeta = loadProjectMeta(activeProjectId);
@@ -6083,7 +6111,14 @@ export default function WorkflowApp() {
                 }
                 saveTasksToFirestore(activeProjectId, { tasks, taskGroups }).catch(() => {});
                 saveUserMeta({ activeProjectId, defaultProjectId })
-                  .then((success) => setSyncStatus(success ? 'synced' : 'error'))
+                  .then((success) => {
+                    if (success) {
+                      firestoreLoadSucceededRef.current = true;
+                      setSyncStatus('synced');
+                    } else {
+                      setSyncStatus('error');
+                    }
+                  })
                   .catch(() => setSyncStatus('error'));
               }
             }}
@@ -6091,6 +6126,7 @@ export default function WorkflowApp() {
             {syncStatus === 'synced' && <Cloud className="w-4 h-4 text-green-500" />}
             {syncStatus === 'syncing' && <Loader className="w-4 h-4 text-blue-500 animate-spin" />}
             {syncStatus === 'error' && <CloudOff className="w-4 h-4 text-red-400" />}
+            {syncStatus === 'local-only' && <AlertTriangle className="w-4 h-4 text-amber-500" />}
             {syncStatus === 'offline' && <CloudOff className="w-4 h-4 text-slate-300" />}
           </div>
 

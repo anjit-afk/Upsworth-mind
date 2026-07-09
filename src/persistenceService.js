@@ -7,7 +7,7 @@
 // - Debounced save helpers for App.jsx integration
 // =============================================================================
 
-import { collection, doc, setDoc, getDoc, getDocs, deleteDoc, increment, serverTimestamp } from 'firebase/firestore';
+import { collection, doc, setDoc, getDoc, getDocs, deleteDoc, updateDoc, increment, serverTimestamp, arrayUnion, arrayRemove } from 'firebase/firestore';
 import { db, isFirebaseConfigured } from './firebase';
 
 // =============================================================================
@@ -522,6 +522,50 @@ export async function saveProjectToFirestore(projectId, metadata) {
       return false;
     }
   });
+}
+
+/**
+ * Atomically add a workspace ID to the project's workspaceIds array in Firestore.
+ * Uses arrayUnion to avoid clobbering concurrent changes from other devices.
+ * @param {string} projectId
+ * @param {string} workspaceId
+ * @returns {Promise<boolean>}
+ */
+export async function addWorkspaceIdToFirestore(projectId, workspaceId) {
+  if (!isFirebaseConfigured() || !db) return false;
+  try {
+    const docRef = doc(db, 'projects', projectId);
+    await updateDoc(docRef, {
+      workspaceIds: arrayUnion(workspaceId),
+      lastModified: serverTimestamp()
+    });
+    return true;
+  } catch (error) {
+    console.warn('[PersistenceService] Error adding workspaceId to Firestore:', error.message);
+    return false;
+  }
+}
+
+/**
+ * Atomically remove a workspace ID from the project's workspaceIds array in Firestore.
+ * Uses arrayRemove to avoid clobbering concurrent changes from other devices.
+ * @param {string} projectId
+ * @param {string} workspaceId
+ * @returns {Promise<boolean>}
+ */
+export async function removeWorkspaceIdFromFirestore(projectId, workspaceId) {
+  if (!isFirebaseConfigured() || !db) return false;
+  try {
+    const docRef = doc(db, 'projects', projectId);
+    await updateDoc(docRef, {
+      workspaceIds: arrayRemove(workspaceId),
+      lastModified: serverTimestamp()
+    });
+    return true;
+  } catch (error) {
+    console.warn('[PersistenceService] Error removing workspaceId from Firestore:', error.message);
+    return false;
+  }
 }
 
 /**
