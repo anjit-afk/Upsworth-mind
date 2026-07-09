@@ -7,7 +7,7 @@
 // - Debounced save helpers for App.jsx integration
 // =============================================================================
 
-import { collection, doc, setDoc, getDoc, getDocs, deleteDoc } from 'firebase/firestore';
+import { collection, doc, setDoc, getDoc, getDocs, deleteDoc, increment, serverTimestamp } from 'firebase/firestore';
 import { db, isFirebaseConfigured } from './firebase';
 
 // =============================================================================
@@ -349,6 +349,127 @@ export async function hydrateProject(projectId) {
 // in-flight/queued slot, so a workspace save cannot discard a metadata save.
 const firestoreWriteQueues = new Map(); // Map<string, { inFlight: boolean, queued: Function|null }>
 
+// =============================================================================
+// RETRY QUEUE - Persist failed Firestore writes for later retry
+// =============================================================================
+
+const RETRY_QUEUE_KEY = 'cm-retry-queue';
+const MAX_RETRY_COUNT = 5;
+const MAX_BACKOFF_MS = 30000;
+
+/**
+ * Load the retry queue from localStorage.
+ * @returns {Array} Array of queued write entries
+ */
+function loadRetryQueue() {
+  try {
+    const raw = localStorage.getItem(RETRY_QUEUE_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Persist the retry queue to localStorage.
+ * @param {Array} queue
+ */
+function saveRetryQueue(queue) {
+  try {
+    localStorage.setItem(RETRY_QUEUE_KEY, JSON.stringify(queue));
+  } catch {
+    // If localStorage is full, log and move on
+    console.warn('[PersistenceService] Could not persist retry queue to localStorage');
+  }
+}
+
+/**
+ * Enqueue a failed write for later retry.
+ * Skipped during retry processing to avoid duplicates.
+ * @param {object} entry - { type: 'project'|'workspace'|'tasks', projectId, workspaceId?, data }
+ */
+let _isProcessingRetryQueue = false;
+
+function enqueueFailedWrite(entry) {
+  // Do not enqueue during retry processing - the retry loop handles re-queuing itself
+  if (_isProcessingRetryQueue) return;
+  const queue = loadRetryQueue();
+  queue.push({
+    id: generateId(),
+    type: entry.type,
+    projectId: entry.projectId,
+    workspaceId: entry.workspaceId || null,
+    data: entry.data,
+    timestamp: Date.now(),
+    retryCount: 0
+  });
+  saveRetryQueue(queue);
+}
+
+/**
+ * Process the retry queue with exponential backoff.
+ * Retries each entry up to MAX_RETRY_COUNT times with delays of 1s, 2s, 4s, 8s, 16s (capped at 30s).
+ * Entries exceeding the retry limit are discarded with a warning.
+ * @returns {Promise<void>}
+ */
+export async function processRetryQueue() {
+  if (!isFirebaseConfigured() || !db) return;
+
+  const queue = loadRetryQueue();
+  if (queue.length === 0) return;
+
+  _isProcessingRetryQueue = true;
+  const remaining = [];
+
+  for (const entry of queue) {
+    if (entry.retryCount >= MAX_RETRY_COUNT) {
+      console.warn('[PersistenceService] Retry limit reached, discarding failed write:', entry.type, entry.projectId, entry.workspaceId || '');
+      continue;
+    }
+
+    // Calculate backoff delay: 1s * 2^retryCount, capped at MAX_BACKOFF_MS
+    const backoffMs = Math.min(1000 * Math.pow(2, entry.retryCount), MAX_BACKOFF_MS);
+    const elapsed = Date.now() - entry.timestamp;
+
+    // Only retry if enough time has passed since last attempt
+    if (elapsed < backoffMs) {
+      remaining.push(entry);
+      continue;
+    }
+
+    let success = false;
+    try {
+      if (entry.type === 'project') {
+        success = await saveProjectToFirestore(entry.projectId, entry.data);
+      } else if (entry.type === 'workspace') {
+        success = await saveWorkspaceToFirestore(entry.projectId, entry.workspaceId, entry.data);
+      } else if (entry.type === 'tasks') {
+        success = await saveTasksToFirestore(entry.projectId, entry.data);
+      }
+    } catch {
+      success = false;
+    }
+
+    if (!success) {
+      // Update retry count and timestamp for next attempt
+      remaining.push({
+        ...entry,
+        retryCount: entry.retryCount + 1,
+        timestamp: Date.now()
+      });
+    }
+    // If success, entry is dropped from queue (not re-added)
+  }
+
+  _isProcessingRetryQueue = false;
+  saveRetryQueue(remaining);
+
+  // If there are still items remaining, schedule another pass
+  if (remaining.length > 0) {
+    const nextDelay = Math.min(1000 * Math.pow(2, Math.min(...remaining.map(e => e.retryCount))), MAX_BACKOFF_MS);
+    setTimeout(() => processRetryQueue(), nextDelay);
+  }
+}
 async function guardedFirestoreSave(path, saveFn) {
   if (!firestoreWriteQueues.has(path)) {
     firestoreWriteQueues.set(path, { inFlight: false, queued: null });
@@ -389,10 +510,15 @@ export async function saveProjectToFirestore(projectId, metadata) {
       // Strip password from the Firestore payload - credentials stay local only
       const { password, ...safeMetadata } = metadata;
       const docRef = doc(db, 'projects', projectId);
-      await setDoc(docRef, safeMetadata, { merge: true });
+      await setDoc(docRef, {
+        ...safeMetadata,
+        revision: increment(1),
+        lastModified: serverTimestamp()
+      }, { merge: true });
       return true;
     } catch (error) {
       console.warn('[PersistenceService] Error saving project to Firestore:', error.message);
+      enqueueFailedWrite({ type: 'project', projectId, data: metadata });
       return false;
     }
   });
@@ -427,10 +553,15 @@ export async function saveWorkspaceToFirestore(projectId, workspaceId, data) {
   return guardedFirestoreSave(`projects/${projectId}/workspaces/${workspaceId}`, async () => {
     try {
       const docRef = doc(db, 'projects', projectId, 'workspaces', workspaceId);
-      await setDoc(docRef, data, { merge: true });
+      await setDoc(docRef, {
+        ...data,
+        revision: increment(1),
+        lastModified: serverTimestamp()
+      }, { merge: true });
       return true;
     } catch (error) {
       console.warn('[PersistenceService] Error saving workspace to Firestore:', error.message);
+      enqueueFailedWrite({ type: 'workspace', projectId, workspaceId, data });
       return false;
     }
   });
@@ -558,6 +689,7 @@ export async function saveTasksToFirestore(projectId, data) {
       return true;
     } catch (error) {
       console.warn('[PersistenceService] Error saving tasks to Firestore:', error.message);
+      enqueueFailedWrite({ type: 'tasks', projectId, data });
       return false;
     }
   });
