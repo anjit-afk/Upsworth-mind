@@ -29,6 +29,14 @@ const KEY_TASKS_PREFIX = 'cm-tasks-';
 /** Schema version for the per-workspace format */
 export const SCHEMA_VERSION = 2;
 
+/**
+ * Tracks the lastModified timestamp of each workspace at the time it was last
+ * successfully synced to Firestore. Used by manualServerSync to avoid spurious
+ * revision bumps when data hasn't changed.
+ * Key: `${projectId}/${workspaceId}`, Value: lastModified timestamp (number)
+ */
+const _lastSyncedTimestamps = new Map();
+
 // =============================================================================
 // ID GENERATION
 // =============================================================================
@@ -603,6 +611,8 @@ export async function saveWorkspaceToFirestore(projectId, workspaceId, data) {
         revision: increment(1),
         lastModified: serverTimestamp()
       }, { merge: true });
+      // Track the lastModified we just wrote so manualServerSync can skip unchanged data
+      _lastSyncedTimestamps.set(`${projectId}/${workspaceId}`, data.lastModified || Date.now());
       return true;
     } catch (error) {
       console.warn('[PersistenceService] Error saving workspace to Firestore:', error.message);
@@ -1199,8 +1209,15 @@ export async function manualServerSync(activeProjectId) {
     const metaResult = await saveProjectToFirestore(activeProjectId, updatedMeta);
     if (!metaResult) return false;
 
-    // Save all workspaces
+    // Save all workspaces (skip unchanged ones to avoid spurious revision bumps)
     for (const ws of workspaces) {
+      const syncKey = `${activeProjectId}/${ws.id}`;
+      const lastSynced = _lastSyncedTimestamps.get(syncKey);
+      const wsLastModified = ws.lastModified || 0;
+      // Skip this workspace if its lastModified matches the last successful sync
+      if (lastSynced && wsLastModified <= lastSynced) {
+        continue;
+      }
       const wsPayload = {
         id: ws.id,
         name: ws.name || 'Workspace',
