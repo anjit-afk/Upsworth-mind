@@ -477,6 +477,8 @@ export default function WorkflowApp() {
   // --- Refs for tracking previous values to avoid redundant saves ---
   const prevWorkspacesRef = useRef(null);
   const prevActiveProjectIdRef = useRef(null);
+  // Guard: skip Firestore write-back on the first autosave run after init loads data
+  const justInitializedRef = useRef(false);
 
   // --- History (Undo/Redo) States ---
   const pastRef = useRef([]);
@@ -1091,6 +1093,9 @@ export default function WorkflowApp() {
       setNextId(10);
       saveMeta({ activeProjectId: 'proj-default', defaultProjectId: 'proj-default', schemaVersion: 2 });
       }
+      justInitializedRef.current = true;
+      // Clear dirty flag on successful init (flush from previous session succeeded or data is fresh)
+      localStorage.removeItem('cm-dirty-flag');
       setInitialized(true);
     };
     init();
@@ -1230,6 +1235,46 @@ export default function WorkflowApp() {
     if (!isMultiTab) setShowMultiTabTooltip(false);
   }, [isMultiTab]);
 
+  // --- Flush pending Firestore writes on tab close or hide ---
+  // Ensures debounced 3s server saves are not lost when the user navigates away.
+  useEffect(() => {
+    const DIRTY_FLAG_KEY = 'cm-dirty-flag';
+
+    const handleBeforeUnload = () => {
+      // Set dirty flag BEFORE flushing so that if flush is killed mid-flight,
+      // the next session knows data may be stale and can re-sync.
+      localStorage.setItem(DIRTY_FLAG_KEY, String(Date.now()));
+      try {
+        flushPendingServerSaves().then(() => {
+          localStorage.removeItem(DIRTY_FLAG_KEY);
+        });
+      } catch {
+        // Best-effort flush; if it throws synchronously the dirty flag remains set
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        localStorage.setItem(DIRTY_FLAG_KEY, String(Date.now()));
+        try {
+          flushPendingServerSaves().then(() => {
+            localStorage.removeItem(DIRTY_FLAG_KEY);
+          });
+        } catch {
+          // Best-effort flush
+        }
+      }
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, []);
+
   // --- Export Reminder Breathing Animation (every 5 minutes) ---
   const exportBreathTimeoutRef = useRef(null);
   useEffect(() => {
@@ -1298,6 +1343,16 @@ export default function WorkflowApp() {
       saveMeta({ ...meta, activeProjectId });
     }
     prevWorkspacesRef.current = currentWorkspaces;
+
+    // --- Guard: skip Firestore write-back on the first run after init ---
+    // After init() loads data from Firestore/localStorage, the autosave fires because
+    // prevWorkspacesRef was null, causing anyChanged=true. Uploading this unchanged
+    // data back to Firestore is wasteful and can cause issues. Skip the server save
+    // on this first run; localStorage writes above are harmless (same data).
+    if (justInitializedRef.current) {
+      justInitializedRef.current = false;
+      return;
+    }
 
     // --- DEBOUNCED (3s) Firestore save ---
     // Read from localStorage inside the callback to avoid stale closure issues.

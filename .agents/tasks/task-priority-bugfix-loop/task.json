@@ -1,0 +1,7 @@
+{
+  "task_id": "task-priority-bugfix-loop",
+  "task_description": "Priority-driven iterative bug-fix loop for the save system. Work through 12 bugs in P0-P3 priority order, fixing each completely before moving to the next.",
+  "status": "in_progress",
+  "feature_order": ["FEAT-001", "FEAT-002", "FEAT-003", "FEAT-004"],
+  "blocked_reason": null
+}

@@ -1,0 +1,23 @@
+{
+  "id": "FEAT-001",
+  "type": "fix",
+  "description": "P0 Critical Fixes: (1) Write-back on load - prevWorkspacesRef.current=null causes immediate re-upload after init, (2) Flush on beforeunload - pending 3s debounced Firestore writes are lost when tab closes",
+  "status": "in_progress",
+  "steps": [
+    "BUG 1 - Write-back on load: In src/App.jsx at the workspace autosave effect (line ~1262), prevWorkspacesRef is initialized as useRef(null) at line 478. On mount, after init() sets workspaces and initialized=true, the autosave effect fires with prevWorkspacesRef.current=null. The loop `const prevWs = prevWorkspaces ? prevWorkspaces.find(...) : null` evaluates prevWorkspaces as null, so prevWs is always null, meaning the reference equality check fails for EVERY workspace, setting anyChanged=true. This re-uploads just-loaded data to Firestore. FIX: Add a `justInitializedRef = useRef(false)` guard. At the end of init() (right before setInitialized(true)), set justInitializedRef.current = true. In the autosave effect, check if justInitializedRef.current is true - if so, skip the Firestore scheduling, set prevWorkspacesRef.current = currentWorkspaces, reset justInitializedRef.current = false, and return early (still allow localStorage save but skip server save).",
+    "BUG 2 - Flush on beforeunload: In src/App.jsx, the beforeunload handler (inside the BroadcastChannel useEffect at line ~1175) only does `channel.postMessage({type:'leave'})`. No flush of pending debounced Firestore writes occurs. FIX: Add a new useEffect that registers its own beforeunload + visibilitychange='hidden' handlers that call flushPendingServerSaves(). For beforeunload, also set a localStorage dirty flag (e.g., 'cm-dirty-flag' = timestamp) BEFORE flushing so that on next load, if the flush failed (tab killed), the app knows to re-sync. The visibilitychange='hidden' handler should also flush. On init load, check for the dirty flag and clear it after successful load (or trigger a sync if data seems stale).",
+    "After both fixes, ensure npm run build passes with no errors."
+  ],
+  "acceptance_criteria": [
+    "After init() loads data from Firestore, the first autosave effect run does NOT schedule a Firestore write (no unnecessary re-upload of just-loaded data)",
+    "When the user closes the tab (beforeunload), any pending debounced Firestore writes are flushed immediately",
+    "When the tab becomes hidden (visibilitychange='hidden'), pending writes are flushed",
+    "A dirty flag in localStorage marks when writes are pending, cleared after successful flush or on next init",
+    "npm run build passes with zero errors"
+  ],
+  "verification": [
+    "npm run build"
+  ],
+  "blocked_reason": null,
+  "findings": ""
+}
