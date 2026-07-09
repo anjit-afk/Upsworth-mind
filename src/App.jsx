@@ -54,7 +54,9 @@ import {
   loadTasksFromFirestore,
   saveUserMeta,
   loadUserMeta,
-  processRetryQueue
+  processRetryQueue,
+  SCHEMA_VERSION,
+  reconcileWorkspaceIds
 } from './persistenceService';
 
 // --- Premium Color Themes (10 colors) ---
@@ -415,7 +417,7 @@ export default function WorkflowApp() {
   const [activeTab, setActiveTab] = useState('');
   const [nextId, setNextId] = useState(10);
   const [initialized, setInitialized] = useState(false);
-  const [syncStatus, setSyncStatus] = useState('offline'); // 'synced', 'syncing', 'error', 'local-only', 'offline'
+  const [syncStatus, setSyncStatus] = useState('offline'); // 'synced', 'syncing', 'error', 'local-only', 'version-mismatch', 'offline'
   const workspaceRef = useRef(null);
 
   // --- UI Layout Panels ---
@@ -762,6 +764,7 @@ export default function WorkflowApp() {
         let firestoreProjects = null;
         let firestoreActiveId = null;
         let firestoreDefaultId = null;
+        let hasVersionMismatch = false;
         if (isFirebaseConfigured()) {
           setSyncStatus('syncing');
           try {
@@ -837,6 +840,19 @@ export default function WorkflowApp() {
                 }
 
                 if (firestoreProjects) {
+                  // Schema version guard: if Firestore has a newer schema than this client,
+                  // refuse to write back (we might corrupt newer-format data)
+                  const firestoreSchemaVersion = projectMeta.schemaVersion || 1;
+                  if (firestoreSchemaVersion > SCHEMA_VERSION) {
+                    console.warn('[Firebase] Cloud data has newer schema (cloud=%d, local=%d). Refusing to upload.', firestoreSchemaVersion, SCHEMA_VERSION);
+                    setSyncStatus('version-mismatch');
+                    hasVersionMismatch = true;
+                    // Still load the Firestore data for display, but prevent autosave uploads
+                    // (firestoreLoadSucceededRef remains false, blocking autosave writes)
+                  } else {
+                    setSyncStatus('synced');
+                  }
+
                   // Hydrate localStorage with ALL project metadata from Firestore
                   for (const proj of firestoreProjects) {
                     const wsIds = (proj.workspaces || []).map(ws => ws.id);
@@ -852,7 +868,6 @@ export default function WorkflowApp() {
                       workspaceIds: proj.workspaceIds || wsIds, schemaVersion: 2
                     });
                   }
-                  setSyncStatus('synced');
                 }
               }
             }
@@ -872,7 +887,18 @@ export default function WorkflowApp() {
           loadedProjects = firestoreProjects;
           loadedActiveId = firestoreActiveId;
           loadedDefaultId = firestoreDefaultId;
-          firestoreLoadSucceededRef.current = true;
+          // Only enable autosave uploads if schema version is compatible
+          if (!hasVersionMismatch) {
+            firestoreLoadSucceededRef.current = true;
+          }
+
+          // Reconcile orphaned workspace subcollection documents
+          // (run only if Firestore load succeeded and schema is compatible)
+          if (!hasVersionMismatch && loadedActiveId) {
+            reconcileWorkspaceIds(loadedActiveId).catch(err => {
+              console.warn('[Firebase] Workspace reconciliation failed:', err.message);
+            });
+          }
 
           // === Local-only metadata enrichment ===
           // Firestore objects intentionally lack local-only fields (e.g. password).
@@ -3666,20 +3692,20 @@ export default function WorkflowApp() {
   const handleCanvasSwitch = useCallback(async (targetWorkspaceId) => {
     if (targetWorkspaceId === activeTabRef.current) return;
 
-    // 1. Immediately save current workspace to localStorage (already done by the effect,
-    //    but ensure latest state is persisted right now)
-    for (const ws of workspaces) {
+    // 1. Immediately save the active workspace to localStorage (the one being switched away from)
+    const activeWs = workspaces.find(ws => ws.id === activeTabRef.current);
+    if (activeWs) {
       const wsData = {
-        id: ws.id,
-        name: ws.name || 'Workspace',
-        nodes: ws.nodes || [],
-        edges: ws.edges || [],
-        groups: ws.groups || [],
-        pins: ws.pins || [],
-        images: sanitizeWorkspaceImages(ws.images),
+        id: activeWs.id,
+        name: activeWs.name || 'Workspace',
+        nodes: activeWs.nodes || [],
+        edges: activeWs.edges || [],
+        groups: activeWs.groups || [],
+        pins: activeWs.pins || [],
+        images: sanitizeWorkspaceImages(activeWs.images),
         lastModified: Date.now()
       };
-      saveWorkspaceToLocal(activeProjectId, ws.id, wsData);
+      saveWorkspaceToLocal(activeProjectId, activeWs.id, wsData);
     }
 
     // 2. Flush pending Firestore debounce timers (await the server write)
@@ -3702,15 +3728,12 @@ export default function WorkflowApp() {
     if (!isFirebaseConfigured() || !activeProjectId) return;
     setSyncStatus('syncing');
     try {
-      const success = await manualServerSync(
-        activeProjectId, workspaces, tasks, taskGroups,
-        activeTab, nextId, reminders, pinGroups
-      );
+      const success = await manualServerSync(activeProjectId);
       setSyncStatus(success ? 'synced' : 'error');
     } catch {
       setSyncStatus('error');
     }
-  }, [activeProjectId, workspaces, tasks, taskGroups, activeTab, nextId, reminders, pinGroups]);
+  }, [activeProjectId]);
 
   // --- Import / Export ---
   const exportData = () => {
@@ -6090,12 +6113,13 @@ export default function WorkflowApp() {
         <div className="relative flex items-center gap-0.5 sm:gap-1 shrink-0">
           {/* Firebase Sync Status Indicator */}
           <div
-            className={`p-1.5 rounded-lg shrink-0 ${(syncStatus === 'error' || syncStatus === 'local-only') ? 'cursor-pointer hover:bg-red-50' : ''}`}
+            className={`p-1.5 rounded-lg shrink-0 ${(syncStatus === 'error' || syncStatus === 'local-only' || syncStatus === 'version-mismatch') ? 'cursor-pointer hover:bg-red-50' : ''}`}
             title={
               syncStatus === 'synced' ? 'All changes saved to cloud - your data is backed up' :
               syncStatus === 'syncing' ? 'Saving your changes to the cloud...' :
               syncStatus === 'error' ? 'Could not save to cloud - click here to try again' :
               syncStatus === 'local-only' ? 'Cloud load failed - saving locally only. Click to retry sync.' :
+              syncStatus === 'version-mismatch' ? 'Cloud data uses a newer schema version. Please update your app to sync.' :
               'Cloud sync is not active - your data is saved locally on this device'
             }
             onClick={() => {
@@ -6127,6 +6151,7 @@ export default function WorkflowApp() {
             {syncStatus === 'syncing' && <Loader className="w-4 h-4 text-blue-500 animate-spin" />}
             {syncStatus === 'error' && <CloudOff className="w-4 h-4 text-red-400" />}
             {syncStatus === 'local-only' && <AlertTriangle className="w-4 h-4 text-amber-500" />}
+            {syncStatus === 'version-mismatch' && <AlertTriangle className="w-4 h-4 text-orange-500" />}
             {syncStatus === 'offline' && <CloudOff className="w-4 h-4 text-slate-300" />}
           </div>
 
