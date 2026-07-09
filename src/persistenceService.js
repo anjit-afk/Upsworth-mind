@@ -27,7 +27,7 @@ const KEY_WORKSPACE_PREFIX = 'cm-ws-';
 const KEY_TASKS_PREFIX = 'cm-tasks-';
 
 /** Schema version for the per-workspace format */
-const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 2;
 
 // =============================================================================
 // ID GENERATION
@@ -512,6 +512,7 @@ export async function saveProjectToFirestore(projectId, metadata) {
       const docRef = doc(db, 'projects', projectId);
       await setDoc(docRef, {
         ...safeMetadata,
+        schemaVersion: safeMetadata.schemaVersion || SCHEMA_VERSION,
         revision: increment(1),
         lastModified: serverTimestamp()
       }, { merge: true });
@@ -714,6 +715,49 @@ export async function loadAllWorkspacesFromFirestore(projectId) {
   } catch (error) {
     console.warn('[PersistenceService] Error loading all workspaces from Firestore:', error.message);
     return null;
+  }
+}
+
+/**
+ * Reconcile workspace IDs in a project's metadata with the actual subcollection documents.
+ * If any workspace documents exist in the subcollection but are NOT listed in workspaceIds,
+ * they are re-added using arrayUnion to restore visibility.
+ *
+ * This protects against orphaned workspaces caused by array clobber from another device.
+ *
+ * @param {string} projectId
+ * @returns {Promise<string[]>} Array of orphaned workspace IDs that were reconciled (empty if none)
+ */
+export async function reconcileWorkspaceIds(projectId) {
+  if (!isFirebaseConfigured() || !db || !projectId) return [];
+
+  try {
+    // 1. Read the project doc to get current workspaceIds
+    const projectDoc = await loadProjectFromFirestore(projectId);
+    if (!projectDoc) return [];
+    const knownIds = new Set(projectDoc.workspaceIds || []);
+
+    // 2. Read all docs from the workspaces subcollection
+    const collRef = collection(db, 'projects', projectId, 'workspaces');
+    const snapshot = await getDocs(collRef);
+    const subcollectionIds = [];
+    snapshot.forEach((docSnap) => {
+      subcollectionIds.push(docSnap.id);
+    });
+
+    // 3. Find orphaned IDs (in subcollection but not in workspaceIds)
+    const orphanedIds = subcollectionIds.filter(id => !knownIds.has(id));
+
+    // 4. Re-add each orphaned ID atomically
+    for (const orphanId of orphanedIds) {
+      await addWorkspaceIdToFirestore(projectId, orphanId);
+      console.info('[PersistenceService] Reconciled orphaned workspace:', orphanId);
+    }
+
+    return orphanedIds;
+  } catch (error) {
+    console.warn('[PersistenceService] Error reconciling workspace IDs:', error.message);
+    return [];
   }
 }
 
@@ -1113,19 +1157,13 @@ export function sanitizeWorkspaceImages(images) {
 
 /**
  * Perform a full manual Firestore sync of the current project state.
- * Saves project metadata, all workspaces, tasks, and userMeta to Firestore.
+ * Reads all data from localStorage (which is always up-to-date since autosave
+ * writes immediately) to avoid stale closure state from React useCallback.
  *
  * @param {string} activeProjectId
- * @param {Array} workspaces
- * @param {Array} tasks
- * @param {Array} taskGroups
- * @param {string} activeTab
- * @param {number} nextId
- * @param {Array} reminders
- * @param {Array} pinGroups
  * @returns {Promise<boolean>} true if all saves succeeded, false if any failed
  */
-export async function manualServerSync(activeProjectId, workspaces, tasks, taskGroups, activeTab, nextId, reminders, pinGroups) {
+export async function manualServerSync(activeProjectId) {
   if (!isFirebaseConfigured() || !db || !activeProjectId) return false;
 
   // First flush any pending debounced saves
@@ -1135,12 +1173,24 @@ export async function manualServerSync(activeProjectId, workspaces, tasks, taskG
     const projMeta = loadProjectMeta(activeProjectId);
     if (!projMeta) return false;
 
+    const workspaceIds = projMeta.workspaceIds || [];
+
+    // Read fresh workspace data from localStorage
+    const workspaces = [];
+    for (const wsId of workspaceIds) {
+      const wsData = loadWorkspace(activeProjectId, wsId);
+      if (wsData) {
+        workspaces.push(wsData);
+      }
+    }
+
+    // Read fresh tasks data from localStorage
+    const tasksData = loadTasks(activeProjectId);
+    const tasks = tasksData ? (tasksData.tasks || []) : [];
+    const taskGroups = tasksData ? (tasksData.taskGroups || []) : [];
+
     const updatedMeta = {
       ...projMeta,
-      activeTab,
-      nextId,
-      reminders,
-      pinGroups,
       workspaceIds: workspaces.map(ws => ws.id),
       lastModified: Date.now()
     };
@@ -1151,7 +1201,7 @@ export async function manualServerSync(activeProjectId, workspaces, tasks, taskG
 
     // Save all workspaces
     for (const ws of workspaces) {
-      const wsData = {
+      const wsPayload = {
         id: ws.id,
         name: ws.name || 'Workspace',
         nodes: ws.nodes || [],
@@ -1161,7 +1211,7 @@ export async function manualServerSync(activeProjectId, workspaces, tasks, taskG
         images: sanitizeWorkspaceImages(ws.images),
         lastModified: Date.now()
       };
-      const wsResult = await saveWorkspaceToFirestore(activeProjectId, ws.id, wsData);
+      const wsResult = await saveWorkspaceToFirestore(activeProjectId, ws.id, wsPayload);
       if (!wsResult) return false;
     }
 
