@@ -2,7 +2,7 @@
   "id": "FEAT-003",
   "type": "fix",
   "description": "P2 Medium Priority Fixes: (6) Array clobber / transactions, (7) Failed-load guard, (8) Stale projectId ref in debounced callbacks",
-  "status": "in_progress",
+  "status": "completed",
   "steps": [
     "BUG 6 - Array clobber / transactions: In persistenceService.js, saveProjectToFirestore uses setDoc({merge:true}) which overwrites arrays (workspaceIds, nodes, edges) instead of merging them atomically. FIX: For workspaceIds mutations specifically (add/remove workspace), use arrayUnion/arrayRemove from firebase/firestore instead of overwriting the entire array. Add new helper functions: addWorkspaceIdToFirestore(projectId, workspaceId) and removeWorkspaceIdFromFirestore(projectId, workspaceId) that use updateDoc with arrayUnion/arrayRemove. For full workspace saves (which contain nodes/edges arrays), the current setDoc merge approach is actually correct since we want to replace the entire workspace state. The real risk is in project metadata where workspaceIds can be concurrently modified. Import updateDoc, arrayUnion, arrayRemove from firebase/firestore. Add the two new helper functions. In App.jsx, when adding/removing workspaces, call these new atomic helpers instead of relying on the full project meta save to propagate the change.",
     "BUG 7 - Failed-load guard: In App.jsx init(), if Firestore read fails (catch block at line ~850), the code falls back to localStorage, loads potentially stale data, then the autosave effect uploads that stale data to Firestore (overwriting newer cloud state). FIX: Add a firestoreLoadSucceededRef = useRef(false) in App.jsx. Set it to true only when Firestore load succeeds in init(). In the autosave effects (workspace, task, metadata), gate the Firestore write scheduling on firestoreLoadSucceededRef.current being true. If the initial Firestore load failed, do NOT auto-upload to Firestore - only local saves are allowed until a manual sync is explicitly triggered by the user. Show a UI indicator when in this degraded state (setSyncStatus to a new state like 'local-only').",
@@ -20,5 +20,5 @@
     "npm run build"
   ],
   "blocked_reason": null,
-  "findings": ""
+  "findings": "All three P2 bugs implemented and verified via npm run build. updateDoc, arrayUnion, arrayRemove imported in persistenceService.js. firestoreLoadSucceededRef gates all three autosave effects. activeProjectIdRef pattern mirrors existing activeTabRef pattern. The manual sync button (error/local-only click handler) sets firestoreLoadSucceededRef.current = true on success to re-enable autosave. AlertTriangle icon was already imported from lucide-react."
 }
