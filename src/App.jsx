@@ -51,7 +51,8 @@ import {
   loadAllProjectsFromFirestore,
   loadTasksFromFirestore,
   saveUserMeta,
-  loadUserMeta
+  loadUserMeta,
+  processRetryQueue
 } from './persistenceService';
 
 // --- Premium Color Themes (10 colors) ---
@@ -812,12 +813,17 @@ export default function WorkflowApp() {
                 firestoreActiveId = userMeta.activeProjectId;
                 firestoreDefaultId = userMeta.defaultProjectId || userMeta.activeProjectId;
 
-                // Check if local data is newer
+                // Check if local data is newer (use revision counter for reliable comparison)
                 const localMeta = loadMeta();
                 if (localMeta && localMeta.activeProjectId) {
                   const localProjMeta = loadProjectMeta(localMeta.activeProjectId);
-                  if (localProjMeta && (localProjMeta.lastModified || 0) > (projectMeta.lastModified || 0)) {
-                    console.info('[Firebase] Local data is newer than cloud subcollection data. Keeping local edits.');
+                  const localRevision = (localProjMeta && localProjMeta.revision) || 0;
+                  const firestoreRevision = projectMeta.revision || 0;
+                  // Prefer revision-based comparison; fall back to lastModified if revisions are equal
+                  const localIsNewer = localRevision > firestoreRevision ||
+                    (localRevision === firestoreRevision && localProjMeta && (localProjMeta.lastModified || 0) > (projectMeta.lastModified || 0));
+                  if (localIsNewer) {
+                    console.info('[Firebase] Local data is newer than cloud subcollection data (revision: local=%d, cloud=%d). Keeping local edits.', localRevision, firestoreRevision);
                     firestoreProjects = null;
                     firestoreActiveId = null;
                     firestoreDefaultId = null;
@@ -947,10 +953,22 @@ export default function WorkflowApp() {
                 workspaceIds: wsIds, schemaVersion: 2
               });
               for (const ws of (proj.workspaces || [])) {
-                saveWorkspaceToLocal(proj.id, ws.id, {
-                  id: ws.id, name: ws.name || 'Workspace', nodes: ws.nodes || [], edges: ws.edges || [],
-                  groups: ws.groups || [], pins: ws.pins || [], images: ws.images || [], lastModified: Date.now()
-                });
+                // Per-workspace freshness: compare local vs Firestore revision/lastModified
+                const localWs = loadWorkspaceFromLocal(proj.id, ws.id);
+                const localWsRevision = (localWs && localWs.revision) || 0;
+                const firestoreWsRevision = ws.revision || 0;
+                const localWsIsNewer = localWsRevision > firestoreWsRevision ||
+                  (localWsRevision === firestoreWsRevision && localWs && (localWs.lastModified || 0) > (ws.lastModified || 0));
+                if (localWsIsNewer) {
+                  // Keep existing local workspace data - it is newer
+                  console.info('[Firebase] Keeping local workspace %s (revision: local=%d, cloud=%d)', ws.id, localWsRevision, firestoreWsRevision);
+                } else {
+                  saveWorkspaceToLocal(proj.id, ws.id, {
+                    id: ws.id, name: ws.name || 'Workspace', nodes: ws.nodes || [], edges: ws.edges || [],
+                    groups: ws.groups || [], pins: ws.pins || [], images: ws.images || [],
+                    revision: ws.revision || 0, lastModified: ws.lastModified || Date.now()
+                  });
+                }
               }
               saveTasks(proj.id, { tasks: proj.tasks || [], taskGroups: proj.taskGroups || [] });
             }
@@ -1104,6 +1122,20 @@ export default function WorkflowApp() {
   useEffect(() => {
     stateRef.current = { workspaces, activeTab, nextId };
   }, [workspaces, activeTab, nextId]);
+
+  // --- Retry Queue: process on init and on 'online' event ---
+  useEffect(() => {
+    if (!initialized) return;
+    // Process any queued failed writes after successful init
+    processRetryQueue();
+
+    const handleOnline = () => {
+      console.info('[PersistenceService] Browser is online, processing retry queue...');
+      processRetryQueue();
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [initialized]);
 
   // --- Timer Countdown Effect ---
   useEffect(() => {
@@ -1316,6 +1348,9 @@ export default function WorkflowApp() {
       const prevWs = prevWorkspaces ? prevWorkspaces.find(pw => pw.id === ws.id) : null;
       if (prevWs === ws && prevWorkspaces) continue; // reference unchanged, skip
       anyChanged = true;
+      // Increment local revision counter for per-workspace freshness tracking
+      const existingWsData = loadWorkspaceFromLocal(activeProjectId, ws.id);
+      const localRevision = ((existingWsData && existingWsData.revision) || 0) + 1;
       const wsData = {
         id: ws.id,
         name: ws.name || 'Workspace',
@@ -1324,12 +1359,15 @@ export default function WorkflowApp() {
         groups: ws.groups || [],
         pins: ws.pins || [],
         images: sanitizeWorkspaceImages(ws.images),
+        revision: localRevision,
         lastModified: Date.now()
       };
       saveWorkspaceToLocal(activeProjectId, ws.id, wsData);
     }
     if (projMeta && anyChanged) {
-      const updatedMeta = { ...projMeta, activeTab, workspaceIds: currentWorkspaces.map(ws => ws.id), lastModified: Date.now() };
+      // Increment local project revision for conflict resolution tracking
+      const localProjRevision = ((projMeta && projMeta.revision) || 0) + 1;
+      const updatedMeta = { ...projMeta, activeTab, workspaceIds: currentWorkspaces.map(ws => ws.id), revision: localProjRevision, lastModified: Date.now() };
       saveProjectMeta(activeProjectId, updatedMeta);
     }
     if (anyChanged) {
