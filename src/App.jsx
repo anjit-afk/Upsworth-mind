@@ -893,8 +893,10 @@ export default function WorkflowApp() {
           }
 
           // Reconcile orphaned workspace subcollection documents
-          // (run only if Firestore load succeeded and schema is compatible)
-          if (!hasVersionMismatch && loadedActiveId) {
+          // Only run if dirty flag is set (indicating a previous session may have
+          // interrupted a flush and clobbered workspaceIds). Avoids 2 Firestore reads
+          // on every cold start when no reconciliation is needed.
+          if (!hasVersionMismatch && loadedActiveId && localStorage.getItem('cm-dirty-flag')) {
             reconcileWorkspaceIds(loadedActiveId).catch(err => {
               console.warn('[Firebase] Workspace reconciliation failed:', err.message);
             });
@@ -1151,8 +1153,34 @@ export default function WorkflowApp() {
       saveMeta({ activeProjectId: 'proj-default', defaultProjectId: 'proj-default', schemaVersion: 2 });
       }
       justInitializedRef.current = true;
-      // Clear dirty flag on successful init (flush from previous session succeeded or data is fresh)
-      localStorage.removeItem('cm-dirty-flag');
+      // Check dirty flag: if a previous session's flush was interrupted, schedule a
+      // forced sync of local data to Firestore after init completes.
+      const dirtyFlag = localStorage.getItem('cm-dirty-flag');
+      if (dirtyFlag && isFirebaseConfigured() && firestoreLoadSucceededRef.current) {
+        // Schedule a recovery sync after a short delay to allow React state to settle
+        setTimeout(() => {
+          const meta = loadMeta();
+          const projId = meta && meta.activeProjectId;
+          if (projId) {
+            console.info('[Persist] Dirty flag detected from previous session, triggering recovery sync...');
+            manualServerSync(projId).then((ok) => {
+              if (ok) {
+                console.info('[Persist] Recovery sync succeeded, clearing dirty flag.');
+                localStorage.removeItem('cm-dirty-flag');
+              } else {
+                console.warn('[Persist] Recovery sync failed, dirty flag retained for next attempt.');
+              }
+            }).catch(() => {
+              console.warn('[Persist] Recovery sync threw, dirty flag retained.');
+            });
+          } else {
+            localStorage.removeItem('cm-dirty-flag');
+          }
+        }, 2000);
+      } else {
+        // No dirty flag or no Firebase configured - clear unconditionally
+        localStorage.removeItem('cm-dirty-flag');
+      }
       setInitialized(true);
     };
     init();
@@ -1456,7 +1484,10 @@ export default function WorkflowApp() {
         const metaPromise = freshProjMeta
           ? saveProjectToFirestore(currentProjectId, { ...freshProjMeta, lastModified: Date.now() })
           : Promise.resolve(true);
-        const userMetaPromise = saveUserMeta({ activeProjectId: currentProjectId, defaultProjectId });
+        // Read defaultProjectId from localStorage to avoid stale closure capture
+        const freshMeta = loadMeta();
+        const currentDefaultProjectId = (freshMeta && freshMeta.defaultProjectId) || currentProjectId;
+        const userMetaPromise = saveUserMeta({ activeProjectId: currentProjectId, defaultProjectId: currentDefaultProjectId });
         return Promise.all([...wsPromises, metaPromise, userMetaPromise])
           .then(results => {
             const allOk = results.every(r => r !== false);
