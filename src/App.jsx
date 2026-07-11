@@ -518,6 +518,11 @@ export default function WorkflowApp() {
   const heartbeatRef = useRef(Date.now());
   // Guard so only one freshness re-check runs at a time.
   const freshnessCheckInFlightRef = useRef(false);
+  // Workspaces/tasks just adopted from the server (return-check / conflict) must
+  // NOT be treated as local edits by the autosave (which would re-mark them dirty
+  // and re-stamp them as edited by THIS device). One-shot suppression.
+  const suppressWsDirtyRef = useRef(new Set());
+  const suppressTasksDirtyRef = useRef(false);
   // Pending per-document conflicts detected at load or during a save.
   const [pendingConflicts, setPendingConflicts] = useState([]);
   const pendingLoadConflictsRef = useRef([]);
@@ -1291,6 +1296,9 @@ export default function WorkflowApp() {
       groups: body.groups, pins: body.pins, images: body.images
     });
     if (projectId === activeProjectIdRef.current) {
+      // Suppress the autosave that this setWorkspaces will trigger, so the adopted
+      // server data is not re-marked dirty or re-stamped as edited by this device.
+      suppressWsDirtyRef.current.add(wsId);
       setWorkspaces(prev => prev.map(w => w.id === wsId
         ? { ...w, name: body.name, nodes: body.nodes, edges: body.edges, groups: computeLayout(body.groups, body.nodes), pins: body.pins, images: body.images }
         : w));
@@ -1331,6 +1339,8 @@ export default function WorkflowApp() {
             id: a.id, name: a.name || 'Workspace', nodes: a.nodes || [], edges: a.edges || [],
             groups: computeLayout(a.groups || [], a.nodes || []), pins: a.pins || [], images: a.images || []
           }));
+          // Suppress autosave re-dirtying for these freshly-adopted workspaces.
+          toAdd.forEach(a => suppressWsDirtyRef.current.add(a.id));
           return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
         });
         setFreshnessToast({ device: (added[0].lastEditedByDevice) || 'another device', at: Date.now(), reason: 'workspace-added' });
@@ -1475,7 +1485,7 @@ export default function WorkflowApp() {
         const t = { tasks: serverData.tasks || [], taskGroups: serverData.taskGroups || [] };
         saveTasks(projectId, t);
         seedSyncState(tasksPath(projectId), serverRev, t);
-        if (projectId === activeProjectIdRef.current) { setTasks(normalizeTasks(t.tasks)); setTaskGroups(t.taskGroups); }
+        if (projectId === activeProjectIdRef.current) { suppressTasksDirtyRef.current = true; setTasks(normalizeTasks(t.tasks)); setTaskGroups(t.taskGroups); }
       } else if (kind === 'meta') {
         const local = loadProjectMeta(projectId) || {};
         const merged = { ...local, ...serverData, workspaceIds: local.workspaceIds, password: local.password };
@@ -1742,6 +1752,13 @@ export default function WorkflowApp() {
     for (const ws of currentWorkspaces) {
       const prevWs = prevWorkspaces ? prevWorkspaces.find(pw => pw.id === ws.id) : null;
       if (prevWs === ws && prevWorkspaces) continue; // reference unchanged, skip
+      // If this workspace was just adopted from the server, this state change is
+      // NOT a user edit - don't mark it dirty or re-stamp its editing device.
+      // Its local body + sync-state were already set correctly by adoption.
+      if (suppressWsDirtyRef.current.has(ws.id)) {
+        suppressWsDirtyRef.current.delete(ws.id);
+        continue;
+      }
       anyChanged = true;
       // Server owns the revision number now; local data carries no revision.
       const wsData = {
@@ -1857,6 +1874,12 @@ export default function WorkflowApp() {
     // Skip the first post-init run so loaded tasks are not re-uploaded/dirtied.
     if (taskAutosaveFirstRunRef.current) {
       taskAutosaveFirstRunRef.current = false;
+      return;
+    }
+    // If tasks were just adopted from the server (conflict resolution), this
+    // state change is not a user edit - don't re-mark dirty or re-upload.
+    if (suppressTasksDirtyRef.current) {
+      suppressTasksDirtyRef.current = false;
       return;
     }
     // Mark tasks dirty (real user change).
