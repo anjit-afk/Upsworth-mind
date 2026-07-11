@@ -211,6 +211,7 @@ export function confirmSynced(path, newServerRev, content) {
   };
   saveSyncStateMap(map);
   _lastCloudSyncAt = Date.now();
+  _syncedSinceSnapshot = true;
 }
 
 /**
@@ -1665,4 +1666,153 @@ export async function fetchServerFreshness(projectId, workspaceId) {
     console.warn('[PersistenceService] fetchServerFreshness failed:', error.message);
   }
   return out;
+}
+
+
+// =============================================================================
+// VERSION HISTORY (Phase 3) - dated, restorable project snapshots
+// =============================================================================
+//
+// Snapshots are stored at:  projects/{projectId}/snapshots/{stamp}
+// where {stamp} is the REAL local date-time "YYYY-MM-DD_HH-mm-ss" (NOT v1/v2,
+// NOT a session/window counter). Each snapshot is a full, self-consistent
+// restore point for the whole project.
+//
+// - Auto snapshots are throttled to at most one per ~10 minutes of active syncing.
+// - Retention: newest 30 are kept; older ones are pruned.
+// - Timezone: the id uses this device's LOCAL clock; createdAtUtc (epoch ms) is
+//   also stored so ordering is unambiguous across devices/timezones.
+// - Images are captured as URLs only (no byte copies) - a documented limitation:
+//   restoring after the underlying Storage file was deleted shows a broken image.
+// - Cloud doc limit is ~1MB; very large projects may fail to snapshot (caught and
+//   skipped) - those still have localStorage + conflict backups.
+// =============================================================================
+
+const KEY_LAST_SNAPSHOT = 'cm-last-snapshot';
+const SNAPSHOT_MIN_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
+const SNAPSHOT_KEEP = 30;
+let _syncedSinceSnapshot = false;
+
+/** Local wall-clock stamp "YYYY-MM-DD_HH-mm-ss". */
+function snapshotStamp(date = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())}_${p(date.getHours())}-${p(date.getMinutes())}-${p(date.getSeconds())}`;
+}
+
+/** Assemble a full, self-consistent project restore point from localStorage. */
+function buildProjectSnapshotData(projectId) {
+  const meta = loadProjectMeta(projectId);
+  if (!meta) return null;
+  const wsIds = meta.workspaceIds || [];
+  const workspaces = [];
+  for (const id of wsIds) {
+    const w = loadWorkspace(projectId, id);
+    if (w) {
+      workspaces.push({
+        id: w.id || id, name: w.name || 'Workspace',
+        nodes: w.nodes || [], edges: w.edges || [], groups: w.groups || [],
+        pins: w.pins || [], images: sanitizeWorkspaceImages(w.images)
+      });
+    }
+  }
+  const t = loadTasks(projectId) || { tasks: [], taskGroups: [] };
+  return {
+    meta: {
+      name: meta.name || 'Untitled', description: meta.description || '',
+      activeTab: meta.activeTab || wsIds[0] || '', nextId: meta.nextId || 10,
+      reminders: meta.reminders || [], pinGroups: meta.pinGroups || [], workspaceIds: wsIds
+    },
+    workspaces,
+    tasks: t.tasks || [], taskGroups: t.taskGroups || []
+  };
+}
+
+/**
+ * Create a version snapshot now (bypasses throttle). Returns the stamp id or null.
+ * @param {string} projectId
+ * @param {'auto'|'manual'|'conflict-backup'|'pre-restore'} reason
+ */
+export async function createSnapshot(projectId, reason = 'auto') {
+  if (!isFirebaseConfigured() || !db || !projectId) return null;
+  const data = buildProjectSnapshotData(projectId);
+  if (!data) return null;
+  let stamp = snapshotStamp();
+  // Burst-prone reasons can collide within the same second - add a short suffix.
+  if (reason === 'conflict-backup' || reason === 'pre-restore') {
+    stamp += '-' + Math.floor(10 + Math.random() * 89);
+  }
+  try {
+    await setDoc(doc(db, 'projects', projectId, 'snapshots', stamp), {
+      stamp, createdAtUtc: Date.now(), device: getDeviceLabel(), reason,
+      projectName: data.meta.name, data
+    });
+    try { localStorage.setItem(KEY_LAST_SNAPSHOT, String(Date.now())); } catch { /* ignore */ }
+    _syncedSinceSnapshot = false;
+    pruneSnapshots(projectId, SNAPSHOT_KEEP).catch(() => {});
+    return stamp;
+  } catch (error) {
+    console.warn('[PersistenceService] createSnapshot failed (project may exceed the 1MB cloud limit):', error.message);
+    return null;
+  }
+}
+
+/**
+ * Create an auto snapshot only if (a) there has been a successful cloud sync
+ * since the last snapshot and (b) at least ~10 minutes have passed. Forced
+ * reasons bypass both checks.
+ */
+export async function maybeSnapshot(projectId, reason = 'auto') {
+  if (!isFirebaseConfigured() || !db || !projectId) return null;
+  if (reason === 'auto') {
+    if (!_syncedSinceSnapshot) return null;
+    let last = 0;
+    try { last = parseInt(localStorage.getItem(KEY_LAST_SNAPSHOT) || '0', 10) || 0; } catch { /* ignore */ }
+    if (Date.now() - last < SNAPSHOT_MIN_INTERVAL_MS) return null;
+  }
+  return await createSnapshot(projectId, reason);
+}
+
+/** List snapshots (metadata only) for a project, newest first. */
+export async function listSnapshots(projectId) {
+  if (!isFirebaseConfigured() || !db || !projectId) return [];
+  try {
+    const snap = await getDocs(collection(db, 'projects', projectId, 'snapshots'));
+    const out = [];
+    snap.forEach((d) => {
+      const v = d.data();
+      out.push({ id: d.id, stamp: v.stamp || d.id, device: v.device || '?', reason: v.reason || 'auto', createdAtUtc: v.createdAtUtc || 0, projectName: v.projectName || '' });
+    });
+    out.sort((a, b) => (b.createdAtUtc || 0) - (a.createdAtUtc || 0));
+    return out;
+  } catch (error) {
+    console.warn('[PersistenceService] listSnapshots failed:', error.message);
+    return [];
+  }
+}
+
+/** Load a full snapshot document (including its data payload). */
+export async function loadSnapshot(projectId, stampId) {
+  if (!isFirebaseConfigured() || !db || !projectId) return null;
+  try {
+    const d = await getDoc(doc(db, 'projects', projectId, 'snapshots', stampId));
+    return d.exists() ? d.data() : null;
+  } catch (error) {
+    console.warn('[PersistenceService] loadSnapshot failed:', error.message);
+    return null;
+  }
+}
+
+/** Keep only the newest `keep` snapshots; delete the rest. */
+export async function pruneSnapshots(projectId, keep = SNAPSHOT_KEEP) {
+  if (!isFirebaseConfigured() || !db || !projectId) return;
+  try {
+    const snap = await getDocs(collection(db, 'projects', projectId, 'snapshots'));
+    const items = [];
+    snap.forEach((d) => items.push({ id: d.id, at: (d.data().createdAtUtc) || 0 }));
+    if (items.length <= keep) return;
+    items.sort((a, b) => b.at - a.at);
+    for (const it of items.slice(keep)) {
+      await deleteDoc(doc(db, 'projects', projectId, 'snapshots', it.id));
+    }
+  } catch { /* best effort */ }
 }
