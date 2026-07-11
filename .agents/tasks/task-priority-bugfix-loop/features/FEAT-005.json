@@ -1,0 +1,24 @@
+{
+  "id": "FEAT-005",
+  "type": "fix",
+  "description": "Address review issues: dirty flag recovery, reconciliation gate, spurious revision bumps, defaultProjectId closure ref",
+  "status": "completed",
+  "steps": [
+    "Issue 2: Make dirty flag drive recovery - on init, check for cm-dirty-flag before clearing it. If present, trigger a forced sync of local data to Firestore after init completes.",
+    "Issue 4: Gate reconcileWorkspaceIds behind dirty flag or skip when workspaceIds already match subcollection - avoid 2 Firestore reads on every cold start.",
+    "Issue 6: manualServerSync spurious revision bumps - skip saveWorkspaceToFirestore when workspace data has not changed (compare lastModified or content hash).",
+    "Issue 7: defaultProjectId in closure - use a ref (defaultProjectIdRef) or read from localStorage (loadMeta) instead of capturing stale state variable in debounced callback."
+  ],
+  "acceptance_criteria": [
+    "Dirty flag is checked on init and triggers a forced sync if detected",
+    "reconcileWorkspaceIds is gated behind dirty flag presence",
+    "manualServerSync does not bump revision for unchanged workspaces",
+    "defaultProjectId is read from a ref or localStorage in debounced callback, not captured from closure",
+    "npm run build passes with zero errors"
+  ],
+  "verification": [
+    "npm run build"
+  ],
+  "blocked_reason": null,
+  "findings": "All 4 priority issues addressed. Issue 2: dirty flag recovery via setTimeout + manualServerSync after init. Issue 4: reconciliation gated behind dirty flag check. Issue 6: _lastSyncedTimestamps map tracks successful writes; manualServerSync skips workspaces where lastModified <= lastSynced. Issue 7: loadMeta() called inside debounced callback to get fresh defaultProjectId. Build passes cleanly."
+}

@@ -1,0 +1,21 @@
+{
+  "project_type": "React + Vite single-page app with Firebase Firestore backend",
+  "language": "JavaScript (JSX)",
+  "build_system": "vite (via npm scripts)",
+  "test_framework": "None (no test runner configured)",
+  "build_command": "npm run build",
+  "test_command": "npm run build (no test suite, build is the verification)",
+  "verification_instructions": "Run `npm run build` and confirm zero errors. Manual code review for correctness.",
+  "snapshot_or_generated_files": null,
+  "setup_instructions": "npm install (already done, node_modules exists)",
+  "environment_constraints": "No test framework. Verification is via successful Vite build. No Docker needed.",
+  "contribution_requirements": "Commit on feature/save-system-improvements branch on top of existing commits.",
+  "key_patterns": "Autosave uses useEffect with immediate localStorage write + 3s debounced Firestore write. createDebouncedServerSaver returns {schedule,cancel,flush}. prevWorkspacesRef tracks previous state for diffing. flushPendingServerSaves() flushes all registered server savers. persistenceService.js exports all persistence functions.",
+  "relevant_files": [
+    "src/App.jsx",
+    "src/persistenceService.js",
+    "src/firebase.js",
+    "src/workspaceValidator.js"
+  ],
+  "directory_structure": "src/ contains all source. App.jsx is ~7877 lines main component. persistenceService.js has localStorage/Firestore APIs and debounced savers. firebase.js has Firebase config and exports db, isFirebaseConfigured."
+}

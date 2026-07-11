@@ -1,0 +1,30 @@
+{
+  "id": "FEAT-001",
+  "type": "feat",
+  "description": "Refactor the save system: immediate local save, 3-second debounced server save, force-save before canvas switch, manual 'Update Server' button, and improved export with date+time filename",
+  "status": "completed",
+  "steps": [
+    "Step 1 - Refactor persistenceService.js to add a new createDebouncedServerSaver(delayMs) that separates local save (immediate) from server save (debounced). The existing createDebouncedSaver pattern can be extended. Add a flushPendingServerSaves() function that immediately executes any queued Firestore saves and returns a Promise that resolves when they complete. Add a manualServerSync(activeProjectId, workspaces, tasks, taskGroups, activeTab, nextId, reminders, pinGroups) function that performs a full Firestore upload of the current project state and returns a Promise<boolean>.",
+    "Step 2 - In App.jsx, refactor the three autosave useEffects (workspace at line ~1240, tasks at line ~1319, metadata at line ~1355). Split each into: (a) an immediate synchronous localStorage write on every change (no debounce), and (b) a 3-second debounced Firestore save. The local save should happen inline (not inside a setTimeout). The Firestore debounce timer should be 3000ms. Keep the guardedFirestoreSave write-race protection for Firestore writes.",
+    "Step 3 - Create a handleCanvasSwitch(targetWorkspaceId) function in App.jsx that: (1) immediately saves the current workspace data to localStorage, (2) flushes any pending Firestore debounce timers (awaits the Firestore write), (3) then calls setActiveTab(targetWorkspaceId). Replace all direct setActiveTab calls used for workspace switching (at approximately lines 5806, 6073, 6662) with handleCanvasSwitch. Exclude setActiveTab calls that are part of project switching (switchProject/cycleToProject), undo/redo, or initialization since those already handle persistence.",
+    "Step 4 - Add a manual 'Update Server' button in the sidebar (next to or near the existing Import/Export buttons area around line 6004). The button should: call the manualServerSync function, show 'syncing' status while in progress, update syncStatus to 'synced' or 'error' on completion. Use the Cloud icon from lucide-react. The button text should be 'Sync to Server' or similar.",
+    "Step 5 - Improve the exportData() function (around line 3488 in App.jsx). Change the filename format from `thoughtflow-YYYY-MM-DD.json` to `ProjectName_YYYY-MM-DD_HH-mm.json` where ProjectName is the active project's name (sanitized for filesystem), and the timestamp includes both date and time. Get the project name from the projects state using activeProjectId."
+  ],
+  "acceptance_criteria": [
+    "npm run build completes successfully with no errors",
+    "localStorage writes happen immediately (synchronously) when workspace state changes - not inside a debounced timer",
+    "Firestore saves are debounced with a 3-second delay after inactivity",
+    "Switching canvases via the workspace dropdown, sidebar list, or portal links triggers an immediate Firestore flush before the switch completes",
+    "A 'Sync to Server' button exists in the sidebar that manually triggers a full Firestore upload",
+    "Export filename follows the pattern ProjectName_YYYY-MM-DD_HH-mm.json with the actual project name and current date+time"
+  ],
+  "verification": [
+    "Run `npm run build` in /projects/sandbox/Upsworth-mind and confirm exit code 0",
+    "Grep for createDebouncedSaver(3000) or equivalent 3-second debounce in the source",
+    "Grep for handleCanvasSwitch to confirm it exists and is used in place of raw setActiveTab for workspace switching",
+    "Grep for 'Sync to Server' or similar button text in App.jsx",
+    "Grep for the new filename format pattern in the exportData function"
+  ],
+  "blocked_reason": null,
+  "findings": "All steps implemented successfully. Build passes with no errors. The old createDebouncedSaver refs (300ms, 500ms, 200ms) were fully replaced by the new immediate-local + 3s-debounced-server pattern. The createDebouncedSaver function is still exported from persistenceService.js (for backward compatibility) but no longer imported in App.jsx."
+}

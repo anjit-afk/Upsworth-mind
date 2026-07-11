@@ -1,0 +1,26 @@
+{
+  "id": "FEAT-002",
+  "type": "fix",
+  "description": "P1 High Priority Fixes: (3) Revision counter for reliable conflict resolution, (4) Per-workspace freshness tracking, (5) Retry queue for failed Firestore writes",
+  "status": "completed",
+  "steps": [
+    "BUG 3 - Revision counter: In src/App.jsx init() (line ~817), the conflict resolution compares client wall-clock lastModified timestamps: `if (localProjMeta.lastModified > projectMeta.lastModified)`. This is unreliable across devices with different clocks. FIX: Add a monotonic `revision` counter to project metadata in persistenceService.js. Each time a Firestore write occurs (in saveProjectToFirestore), increment revision via Firestore's increment(). On init conflict resolution, compare revision numbers instead of (or in addition to) lastModified. Use serverTimestamp() for the lastModified field written to Firestore so we have a canonical server time. Keep client-side lastModified in localStorage for local-only display but use revision for sync decisions. Update persistenceService.js: import increment, serverTimestamp from firebase/firestore. Modify saveProjectToFirestore to include revision: increment(1) and lastModified: serverTimestamp() in the merge payload. In App.jsx init conflict resolution, compare revision numbers.",
+    "BUG 4 - Per-workspace freshness: Currently there is a single project-level lastModified that loses granularity when multiple workspaces change independently across devices. FIX: Each workspace document in Firestore already has its own lastModified (set in the autosave effect). During init merge, when comparing local vs Firestore workspace data, compare per-workspace lastModified (and per-workspace revision if added). In App.jsx init(), after loading Firestore workspaces, compare each workspace's lastModified with the corresponding localStorage workspace data. Keep the newer version for each workspace independently, rather than an all-or-nothing project-level decision. Add a `revision` field to workspace saves in persistenceService.js (saveWorkspaceToFirestore) using increment(1).",
+    "BUG 5 - Retry queue: In persistenceService.js, when saveProjectToFirestore, saveWorkspaceToFirestore, or saveTasksToFirestore fail (return false), the write is silently dropped. FIX: Add a retry queue mechanism. Create a new module-level queue in persistenceService.js that stores failed writes in localStorage under key 'cm-retry-queue'. Each entry has {path, type, projectId, workspaceId?, data, timestamp, retryCount}. On failure in any guarded save function, push to the retry queue. Export a processRetryQueue() function that reads the queue and retries each entry with exponential backoff (1s, 2s, 4s, max 30s). Call processRetryQueue() on init (after successful Firestore load) and on 'online' event. Add a useEffect in App.jsx that listens for 'online' event and calls processRetryQueue(). Cap retries at 5 attempts per entry, then discard with a console.warn.",
+    "After all P1 fixes, ensure npm run build passes with no errors."
+  ],
+  "acceptance_criteria": [
+    "Project metadata in Firestore includes a monotonically increasing revision counter",
+    "Workspace documents in Firestore include per-workspace revision counters",
+    "Conflict resolution during init uses revision numbers instead of (or in addition to) client timestamps",
+    "Failed Firestore writes are persisted to a localStorage retry queue",
+    "The retry queue is processed on page load and when the browser goes online",
+    "Retry uses exponential backoff capped at 5 attempts",
+    "npm run build passes with zero errors"
+  ],
+  "verification": [
+    "npm run build"
+  ],
+  "blocked_reason": null,
+  "findings": "All three P1 bugs implemented and build verified. Key design decisions: (1) Revision counter uses Firestore increment() so it is monotonically increasing regardless of client clock. serverTimestamp() replaces client Date.now() for Firestore lastModified. Local autosave also increments a local revision counter so local-vs-cloud comparison works on next load. (2) Per-workspace freshness comparison happens during init hydration - each workspace individually compared by revision then lastModified. (3) Retry queue uses _isProcessingRetryQueue flag to prevent re-enqueue loops during retry processing. Exponential backoff with setTimeout scheduling for remaining items."
+}

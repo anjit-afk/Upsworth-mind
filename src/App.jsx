@@ -31,13 +31,20 @@ import {
   loadProjectMeta,
   loadAllProjectIds,
   generateId,
-  createDebouncedSaver,
+  createDebouncedServerSaver,
+  registerServerSaver,
+  unregisterServerSaver,
+  flushPendingServerSaves,
+  manualServerSync,
+  sanitizeWorkspaceImages,
   hydrateProject,
   enrichProjectWithLocalMetadata,
   saveWorkspaceToFirestore,
   deleteWorkspaceFromFirestore,
   deleteProjectFromFirestore,
   removeWorkspaceLocal,
+  addWorkspaceIdToFirestore,
+  removeWorkspaceIdFromFirestore,
   saveTasksToFirestore,
   saveProjectToFirestore,
   loadProjectFromFirestore,
@@ -46,7 +53,34 @@ import {
   loadAllProjectsFromFirestore,
   loadTasksFromFirestore,
   saveUserMeta,
-  loadUserMeta
+  loadUserMeta,
+  processRetryQueue,
+  SCHEMA_VERSION,
+  reconcileWorkspaceIds,
+  // --- Phase 1 data-safety additions ---
+  metaPath,
+  tasksPath,
+  wsPath,
+  seedSyncState,
+  markDirty,
+  confirmSynced,
+  getSyncState,
+  isDirty,
+  rebaseDirty,
+  registerConflictHandler,
+  deleteWorkspaceSafely,
+  ensureWorkspaceIds,
+  fetchServerFreshness,
+  computeContentHash,
+  getDeviceLabel,
+  deviceNeedsNaming,
+  setDeviceName,
+  getLastCloudSyncAt,
+  hasDirtyDocs,
+  maybeSnapshot,
+  createSnapshot,
+  listSnapshots,
+  loadSnapshot
 } from './persistenceService';
 
 // --- Premium Color Themes (10 colors) ---
@@ -407,7 +441,7 @@ export default function WorkflowApp() {
   const [activeTab, setActiveTab] = useState('');
   const [nextId, setNextId] = useState(10);
   const [initialized, setInitialized] = useState(false);
-  const [syncStatus, setSyncStatus] = useState('offline'); // 'synced', 'syncing', 'error', 'offline'
+  const [syncStatus, setSyncStatus] = useState('offline'); // 'synced', 'syncing', 'error', 'local-only', 'version-mismatch', 'offline'
   const workspaceRef = useRef(null);
 
   // --- UI Layout Panels ---
@@ -448,14 +482,75 @@ export default function WorkflowApp() {
   const toggleEditingStateRef = useRef(null);
   const pasteOffsetRef = useRef(0);
 
-  // --- Stable debounced saver instances (created once, reused across re-renders) ---
-  const debouncedWorkspaceSaverRef = useRef(createDebouncedSaver(300));
-  const debouncedTaskSaverRef = useRef(createDebouncedSaver(500));
-  const debouncedMetaSaverRef = useRef(createDebouncedSaver(200));
+  // Ref to track activeTab without causing useCallback identity changes
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+
+  // --- Debounced SERVER savers (3s debounce, 30s maximum-wait ceiling) ---
+  // The 30s ceiling guarantees the cloud is never more than ~30s behind, even
+  // during nonstop editing where the 3s debounce would otherwise keep resetting.
+  const serverWorkspaceSaverRef = useRef(createDebouncedServerSaver(3000, 30000));
+  const serverTaskSaverRef = useRef(createDebouncedServerSaver(3000, 30000));
+  const serverMetaSaverRef = useRef(createDebouncedServerSaver(3000, 30000));
+
+  // Register server savers for global flush
+  useEffect(() => {
+    registerServerSaver(serverWorkspaceSaverRef.current);
+    registerServerSaver(serverTaskSaverRef.current);
+    registerServerSaver(serverMetaSaverRef.current);
+    return () => {
+      unregisterServerSaver(serverWorkspaceSaverRef.current);
+      unregisterServerSaver(serverTaskSaverRef.current);
+      unregisterServerSaver(serverMetaSaverRef.current);
+    };
+  }, []);
 
   // --- Refs for tracking previous values to avoid redundant saves ---
   const prevWorkspacesRef = useRef(null);
   const prevActiveProjectIdRef = useRef(null);
+  // Guard: skip Firestore write-back on the first autosave run after init loads data
+  const justInitializedRef = useRef(false);
+  // Guard: prevent autosave from uploading stale data if Firestore initial load failed
+  const firestoreLoadSucceededRef = useRef(false);
+  // Ref to track activeProjectId without stale closures in debounced callbacks
+  const activeProjectIdRef = useRef(null);
+
+  // --- Phase 1: activity tracking, return-check, conflicts, device naming ---
+  // Timestamp of last real user interaction (for wake/idle detection).
+  const lastActivityRef = useRef(Date.now());
+  // Heartbeat timestamp to detect a device wake-from-sleep (large time jump).
+  const heartbeatRef = useRef(Date.now());
+  // Guard so only one freshness re-check runs at a time.
+  const freshnessCheckInFlightRef = useRef(false);
+  // Workspaces/tasks just adopted from the server (return-check / conflict) must
+  // NOT be treated as local edits by the autosave (which would re-mark them dirty
+  // and re-stamp them as edited by THIS device). One-shot suppression.
+  const suppressWsDirtyRef = useRef(new Set());
+  const suppressTasksDirtyRef = useRef(false);
+  // Pending per-document conflicts detected at load or during a save.
+  const [pendingConflicts, setPendingConflicts] = useState([]);
+  const pendingLoadConflictsRef = useRef([]);
+  // First-run device-name picker (Phase 2 UI; identity captured now for tagging).
+  const [showDevicePicker, setShowDevicePicker] = useState(false);
+  // Skip the first (post-init) run of the task/meta autosave effects so loaded
+  // data is not immediately re-uploaded / marked dirty.
+  const taskAutosaveFirstRunRef = useRef(true);
+  const metaAutosaveFirstRunRef = useRef(true);
+  // A human-readable data-freshness note shown after a return-check reload.
+  const [freshnessToast, setFreshnessToast] = useState(null);
+  // --- Phase 2 trust UI state ---
+  const [isOnline, setIsOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
+  const [nowTick, setNowTick] = useState(0); // ticks periodically to refresh relative times
+  const [showSyncPopover, setShowSyncPopover] = useState(false);
+  const [deviceNameLabel, setDeviceNameLabel] = useState(getDeviceLabel());
+  const [renamingDevice, setRenamingDevice] = useState(false);
+  // --- Phase 3 version history state ---
+  const [showHistory, setShowHistory] = useState(false);
+  const [historyItems, setHistoryItems] = useState([]);      // cloud snapshots
+  const [historyBackups, setHistoryBackups] = useState([]);  // local conflict backups
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyBusy, setHistoryBusy] = useState(false);     // restore/snapshot in progress
+  const [confirmRestoreId, setConfirmRestoreId] = useState(null);
 
   // --- History (Undo/Redo) States ---
   const pastRef = useRef([]);
@@ -732,6 +827,7 @@ export default function WorkflowApp() {
         let firestoreProjects = null;
         let firestoreActiveId = null;
         let firestoreDefaultId = null;
+        let hasVersionMismatch = false;
         if (isFirebaseConfigured()) {
           setSyncStatus('syncing');
           try {
@@ -789,19 +885,72 @@ export default function WorkflowApp() {
                 firestoreActiveId = userMeta.activeProjectId;
                 firestoreDefaultId = userMeta.defaultProjectId || userMeta.activeProjectId;
 
-                // Check if local data is newer
-                const localMeta = loadMeta();
-                if (localMeta && localMeta.activeProjectId) {
-                  const localProjMeta = loadProjectMeta(localMeta.activeProjectId);
-                  if (localProjMeta && (localProjMeta.lastModified || 0) > (projectMeta.lastModified || 0)) {
-                    console.info('[Firebase] Local data is newer than cloud subcollection data. Keeping local edits.');
-                    firestoreProjects = null;
-                    firestoreActiveId = null;
-                    firestoreDefaultId = null;
+                // --- SERVER-AUTHORITATIVE LOAD WITH DIRTY-EDIT PRESERVATION ---
+                // The cloud is the source of truth on load, EXCEPT for documents
+                // this device has un-uploaded local edits for (dirty). Those edits
+                // are kept; if the cloud ALSO advanced past our baseRev, a conflict
+                // is queued for the user. This both prevents losing unsynced edits
+                // on a refresh AND prevents a stale device from overwriting newer
+                // cloud data. We never discard the freshly-loaded Firestore data.
+                const _pid = userMeta.activeProjectId;
+                // Project metadata document
+                {
+                  const mPath = metaPath(_pid);
+                  const st = getSyncState(mPath);
+                  const serverRev = projectMeta.revision || 0;
+                  if (st.dirty && st.baseRev != null && serverRev > st.baseRev) {
+                    pendingLoadConflictsRef.current.push({ path: mPath, kind: 'meta', projectId: _pid, serverRev, serverData: projectMeta });
+                  } else if (!st.dirty) {
+                    seedSyncState(mPath, serverRev, null);
+                  }
+                }
+                // Tasks document
+                if (tasksData) {
+                  const tPath = tasksPath(_pid);
+                  const st = getSyncState(tPath);
+                  const serverRev = tasksData.revision || 0;
+                  const serverContent = { tasks: tasksData.tasks || [], taskGroups: tasksData.taskGroups || [] };
+                  if (st.dirty && st.baseRev != null && serverRev > st.baseRev) {
+                    pendingLoadConflictsRef.current.push({ path: tPath, kind: 'tasks', projectId: _pid, serverRev, serverData: tasksData });
+                  } else if (!st.dirty) {
+                    seedSyncState(tPath, serverRev, serverContent);
+                  }
+                }
+                // Active project's workspace documents (preserve dirty local bodies)
+                for (let i = 0; i < loadedWorkspaces.length; i++) {
+                  const ws = loadedWorkspaces[i];
+                  const path = wsPath(_pid, ws.id);
+                  const st = getSyncState(path);
+                  const serverRev = ws.revision || 0;
+                  const localBody = loadWorkspaceFromLocal(_pid, ws.id);
+                  if (st.dirty && localBody) {
+                    // Keep this device's unsynced edits visible in React state
+                    loadedWorkspaces[i] = { ...localBody };
+                    if (st.baseRev != null && serverRev > st.baseRev) {
+                      pendingLoadConflictsRef.current.push({ path, kind: 'workspace', projectId: _pid, workspaceId: ws.id, serverRev, serverData: ws, localData: localBody });
+                    }
+                    // Keep dirty + baseRev so a later sync re-uploads these edits
+                  } else {
+                    // Clean document -> adopt the authoritative server copy
+                    seedSyncState(path, serverRev, ws);
+                    saveWorkspaceToLocal(_pid, ws.id, { ...ws });
                   }
                 }
 
                 if (firestoreProjects) {
+                  // Schema version guard: if Firestore has a newer schema than this client,
+                  // refuse to write back (we might corrupt newer-format data)
+                  const firestoreSchemaVersion = projectMeta.schemaVersion || 1;
+                  if (firestoreSchemaVersion > SCHEMA_VERSION) {
+                    console.warn('[Firebase] Cloud data has newer schema (cloud=%d, local=%d). Refusing to upload.', firestoreSchemaVersion, SCHEMA_VERSION);
+                    setSyncStatus('version-mismatch');
+                    hasVersionMismatch = true;
+                    // Still load the Firestore data for display, but prevent autosave uploads
+                    // (firestoreLoadSucceededRef remains false, blocking autosave writes)
+                  } else {
+                    setSyncStatus('synced');
+                  }
+
                   // Hydrate localStorage with ALL project metadata from Firestore
                   for (const proj of firestoreProjects) {
                     const wsIds = (proj.workspaces || []).map(ws => ws.id);
@@ -817,7 +966,6 @@ export default function WorkflowApp() {
                       workspaceIds: proj.workspaceIds || wsIds, schemaVersion: 2
                     });
                   }
-                  setSyncStatus('synced');
                 }
               }
             }
@@ -837,6 +985,21 @@ export default function WorkflowApp() {
           loadedProjects = firestoreProjects;
           loadedActiveId = firestoreActiveId;
           loadedDefaultId = firestoreDefaultId;
+          // Only enable autosave uploads if schema version is compatible
+          if (!hasVersionMismatch) {
+            firestoreLoadSucceededRef.current = true;
+          }
+
+          // Reconcile orphaned workspace subcollection documents on EVERY cold
+          // start. This recovers any workspace whose ID was dropped from the list
+          // by a stale device (the reported disappearing-workspace bug), while the
+          // tombstone guard in reconcileWorkspaceIds prevents resurrecting a
+          // workspace that was intentionally deleted.
+          if (!hasVersionMismatch && loadedActiveId) {
+            reconcileWorkspaceIds(loadedActiveId).catch(err => {
+              console.warn('[Firebase] Workspace reconciliation failed:', err.message);
+            });
+          }
 
           // === Local-only metadata enrichment ===
           // Firestore objects intentionally lack local-only fields (e.g. password).
@@ -874,6 +1037,12 @@ export default function WorkflowApp() {
               loadedDefaultId = meta.defaultProjectId || meta.activeProjectId;
             }
           }
+        }
+
+        // If Firebase is configured but Firestore load failed, and localStorage has data,
+        // set sync status to 'local-only' to indicate degraded state
+        if (isFirebaseConfigured() && !firestoreLoadSucceededRef.current && loadedProjects) {
+          setSyncStatus('local-only');
         }
 
         if (loadedProjects && loadedProjects.length > 0) {
@@ -924,9 +1093,14 @@ export default function WorkflowApp() {
                 workspaceIds: wsIds, schemaVersion: 2
               });
               for (const ws of (proj.workspaces || [])) {
+                // Freshness/dirty resolution already happened above (server-authoritative
+                // load with dirty preservation + seedSyncState). Here we just persist
+                // the resolved body to localStorage during field migration. `ws` already
+                // holds the correct body (local edits for dirty docs, server for clean).
                 saveWorkspaceToLocal(proj.id, ws.id, {
                   id: ws.id, name: ws.name || 'Workspace', nodes: ws.nodes || [], edges: ws.edges || [],
-                  groups: ws.groups || [], pins: ws.pins || [], images: ws.images || [], lastModified: Date.now()
+                  groups: ws.groups || [], pins: ws.pins || [], images: ws.images || [],
+                  lastModified: ws.lastModified || Date.now()
                 });
               }
               saveTasks(proj.id, { tasks: proj.tasks || [], taskGroups: proj.taskGroups || [] });
@@ -1070,6 +1244,35 @@ export default function WorkflowApp() {
       setNextId(10);
       saveMeta({ activeProjectId: 'proj-default', defaultProjectId: 'proj-default', schemaVersion: 2 });
       }
+      justInitializedRef.current = true;
+      // Check dirty flag: if a previous session's flush was interrupted, schedule a
+      // forced sync of local data to Firestore after init completes.
+      const dirtyFlag = localStorage.getItem('cm-dirty-flag');
+      if (dirtyFlag && isFirebaseConfigured() && firestoreLoadSucceededRef.current) {
+        // Schedule a recovery sync after a short delay to allow React state to settle
+        setTimeout(() => {
+          const meta = loadMeta();
+          const projId = meta && meta.activeProjectId;
+          if (projId) {
+            console.info('[Persist] Dirty flag detected from previous session, triggering recovery sync...');
+            manualServerSync(projId).then((ok) => {
+              if (ok) {
+                console.info('[Persist] Recovery sync succeeded, clearing dirty flag.');
+                localStorage.removeItem('cm-dirty-flag');
+              } else {
+                console.warn('[Persist] Recovery sync failed, dirty flag retained for next attempt.');
+              }
+            }).catch(() => {
+              console.warn('[Persist] Recovery sync threw, dirty flag retained.');
+            });
+          } else {
+            localStorage.removeItem('cm-dirty-flag');
+          }
+        }, 2000);
+      } else {
+        // No dirty flag or no Firebase configured - clear unconditionally
+        localStorage.removeItem('cm-dirty-flag');
+      }
       setInitialized(true);
     };
     init();
@@ -1078,6 +1281,388 @@ export default function WorkflowApp() {
   useEffect(() => {
     stateRef.current = { workspaces, activeTab, nextId };
   }, [workspaces, activeTab, nextId]);
+
+  // Keep activeProjectIdRef in sync for debounced callbacks (avoids stale closures)
+  useEffect(() => {
+    activeProjectIdRef.current = activeProjectId;
+  }, [activeProjectId]);
+
+  // =========================================================================
+  // PHASE 1: read-before-write on return + per-document conflict handling
+  // =========================================================================
+
+  // Adopt a server workspace copy into local storage + React state (clean docs).
+  const adoptServerWorkspace = useCallback((projectId, wsId, serverData) => {
+    if (!serverData) return;
+    const body = {
+      id: wsId, name: serverData.name || 'Workspace',
+      nodes: serverData.nodes || [], edges: serverData.edges || [],
+      groups: serverData.groups || [], pins: serverData.pins || [],
+      images: serverData.images || [], lastModified: serverData.lastModified || Date.now(),
+      lastEditedByDevice: serverData.lastEditedByDevice || null
+    };
+    saveWorkspaceToLocal(projectId, wsId, body);
+    seedSyncState(wsPath(projectId, wsId), serverData.revision || 0, {
+      id: body.id, name: body.name, nodes: body.nodes, edges: body.edges,
+      groups: body.groups, pins: body.pins, images: body.images
+    });
+    if (projectId === activeProjectIdRef.current) {
+      // Suppress the autosave that this setWorkspaces will trigger, so the adopted
+      // server data is not re-marked dirty or re-stamped as edited by this device.
+      suppressWsDirtyRef.current.add(wsId);
+      setWorkspaces(prev => prev.map(w => w.id === wsId
+        ? { ...w, name: body.name, nodes: body.nodes, edges: body.edges, groups: computeLayout(body.groups, body.nodes), pins: body.pins, images: body.images }
+        : w));
+    }
+  }, []);
+
+  // Pull the project's workspace list from the server and add any workspaces
+  // created on another device (clean-adoption of newly-added canvases).
+  const reloadProjectWorkspaceList = useCallback(async (projectId) => {
+    try {
+      const meta = await loadProjectFromFirestore(projectId);
+      if (!meta) return;
+      const serverIds = meta.workspaceIds || [];
+      const localMeta = loadProjectMeta(projectId) || {};
+      const localIds = localMeta.workspaceIds || [];
+      const newIds = serverIds.filter(id => !localIds.includes(id) && !isDirty(wsPath(projectId, id)));
+      if (newIds.length === 0) {
+        seedSyncState(metaPath(projectId), meta.revision || 0, null);
+        return;
+      }
+      const added = [];
+      for (const id of newIds) {
+        const wsData = await loadWorkspaceFromFirestore(projectId, id);
+        if (wsData) {
+          saveWorkspaceToLocal(projectId, id, { ...wsData });
+          seedSyncState(wsPath(projectId, id), wsData.revision || 0, wsData);
+          added.push(wsData);
+        }
+      }
+      // Persist the merged list locally and refresh React state if active project
+      const mergedIds = Array.from(new Set([...localIds, ...serverIds]));
+      saveProjectMeta(projectId, { ...localMeta, workspaceIds: mergedIds });
+      seedSyncState(metaPath(projectId), meta.revision || 0, null);
+      if (projectId === activeProjectIdRef.current && added.length > 0) {
+        setWorkspaces(prev => {
+          const have = new Set(prev.map(w => w.id));
+          const toAdd = added.filter(a => !have.has(a.id)).map(a => ({
+            id: a.id, name: a.name || 'Workspace', nodes: a.nodes || [], edges: a.edges || [],
+            groups: computeLayout(a.groups || [], a.nodes || []), pins: a.pins || [], images: a.images || []
+          }));
+          // Suppress autosave re-dirtying for these freshly-adopted workspaces.
+          toAdd.forEach(a => suppressWsDirtyRef.current.add(a.id));
+          return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
+        });
+        setFreshnessToast({ device: (added[0].lastEditedByDevice) || 'another device', at: Date.now(), reason: 'workspace-added' });
+      }
+    } catch { /* best effort */ }
+  }, []);
+
+  // The freshness probe used by all return triggers + the background poll.
+  const runFreshnessCheck = useCallback(async (reason) => {
+    if (freshnessCheckInFlightRef.current) return;
+    if (!isFirebaseConfigured() || !firestoreLoadSucceededRef.current) return;
+    const projectId = activeProjectIdRef.current;
+    const wsId = activeTabRef.current;
+    if (!projectId) return;
+    freshnessCheckInFlightRef.current = true;
+    try {
+      const fresh = await fetchServerFreshness(projectId, wsId);
+      // Active workspace: adopt if clean, conflict if dirty.
+      if (wsId && fresh.wsRev != null && fresh.wsData) {
+        const path = wsPath(projectId, wsId);
+        const st = getSyncState(path);
+        if (fresh.wsRev > (st.baseRev == null ? -1 : st.baseRev)) {
+          if (isDirty(path)) {
+            setPendingConflicts(prev => prev.some(c => c.path === path) ? prev : [...prev, {
+              path, kind: 'workspace', projectId, workspaceId: wsId, serverRev: fresh.wsRev,
+              serverData: fresh.wsData, localData: loadWorkspaceFromLocal(projectId, wsId)
+            }]);
+          } else {
+            adoptServerWorkspace(projectId, wsId, fresh.wsData);
+            setFreshnessToast({ device: fresh.wsData.lastEditedByDevice || 'another device', at: Date.now(), reason });
+          }
+        }
+      }
+      // Project metadata advanced -> a workspace may have been added elsewhere.
+      if (fresh.metaRev != null) {
+        const mPath = metaPath(projectId);
+        const st = getSyncState(mPath);
+        if (fresh.metaRev > (st.baseRev == null ? -1 : st.baseRev) && !isDirty(mPath)) {
+          await reloadProjectWorkspaceList(projectId);
+        }
+      }
+    } catch { /* ignore */ } finally {
+      freshnessCheckInFlightRef.current = false;
+    }
+  }, [adoptServerWorkspace, reloadProjectWorkspaceList]);
+
+  // Actively PUSH any un-uploaded edits now, instead of waiting for the debounced
+  // timer (which browsers throttle heavily when the tab is backgrounded/unfocused).
+  // Called on return-to-tab / focus / reconnect and on the heartbeat safety net.
+  const pushDirtyNow = useCallback(async () => {
+    if (!isFirebaseConfigured() || !firestoreLoadSucceededRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const projectId = activeProjectIdRef.current;
+    if (!projectId || !hasDirtyDocs(projectId)) return;
+    try {
+      setSyncStatus('syncing');
+      // Fire any pending (possibly throttled) debounced upload immediately.
+      await flushPendingServerSaves();
+      // If a pending callback was lost (e.g. cancelled) but edits remain, force a
+      // full manual sync so nothing stays stuck as "unsaved".
+      if (hasDirtyDocs(projectId)) {
+        const ok = await manualServerSync(projectId);
+        setSyncStatus(ok ? 'synced' : 'error');
+      } else {
+        setSyncStatus('synced');
+      }
+    } catch { setSyncStatus('error'); }
+  }, []);
+
+  // --- Phase 3: open the version history panel and load its contents ---
+  const openHistory = useCallback(async () => {
+    setShowSyncPopover(false);
+    setShowHistory(true);
+    setHistoryLoading(true);
+    // Local conflict backups (this device) - always available, even offline.
+    let backups = [];
+    try { backups = JSON.parse(localStorage.getItem('cm-conflict-backups') || '[]'); } catch { backups = []; }
+    setHistoryBackups(backups.slice().reverse());
+    // Cloud snapshots for the active project.
+    const items = await listSnapshots(activeProjectIdRef.current);
+    setHistoryItems(items);
+    setHistoryLoading(false);
+  }, []);
+
+  // --- Phase 3: restore a full-project snapshot (undoable via a pre-restore snapshot) ---
+  const restoreSnapshot = useCallback(async (stampId) => {
+    const projectId = activeProjectIdRef.current;
+    if (!projectId) return;
+    setHistoryBusy(true);
+    try {
+      const snap = await loadSnapshot(projectId, stampId);
+      if (!snap || !snap.data) { setErrorMessage('Could not load that version.'); return; }
+      // 1. Snapshot the CURRENT state first, so this restore is itself undoable.
+      await createSnapshot(projectId, 'pre-restore');
+      const d = snap.data;
+      const snapIds = (d.workspaces || []).map(w => w.id);
+      const curMeta = loadProjectMeta(projectId) || {};
+      const curIds = curMeta.workspaceIds || [];
+      // 2. Delete workspaces that are not part of the restored version.
+      for (const id of curIds) {
+        if (!snapIds.includes(id)) { deleteWorkspaceSafely(projectId, id).catch(() => {}); removeWorkspaceLocal(projectId, id); }
+      }
+      // 3. Write restored workspaces locally + mark dirty (autosave/push uploads them).
+      for (const w of (d.workspaces || [])) {
+        const body = {
+          id: w.id, name: w.name || 'Workspace', nodes: w.nodes || [], edges: w.edges || [],
+          groups: w.groups || [], pins: w.pins || [], images: w.images || [],
+          lastModified: Date.now(), lastEditedByDevice: getDeviceLabel()
+        };
+        saveWorkspaceToLocal(projectId, w.id, body);
+        markDirty(wsPath(projectId, w.id), body);
+      }
+      if (isFirebaseConfigured() && snapIds.length > 0) ensureWorkspaceIds(projectId, snapIds).catch(() => {});
+      // 4. Restore metadata + tasks.
+      const newMeta = {
+        ...curMeta, name: d.meta.name ?? curMeta.name, description: d.meta.description ?? curMeta.description,
+        activeTab: d.meta.activeTab, nextId: d.meta.nextId || 10, reminders: d.meta.reminders || [],
+        pinGroups: d.meta.pinGroups || [], workspaceIds: snapIds
+      };
+      saveProjectMeta(projectId, newMeta);
+      markDirty(metaPath(projectId), { nextId: newMeta.nextId, reminders: newMeta.reminders, pinGroups: newMeta.pinGroups });
+      saveTasks(projectId, { tasks: d.tasks || [], taskGroups: d.taskGroups || [] });
+      markDirty(tasksPath(projectId), { tasks: d.tasks || [], taskGroups: d.taskGroups || [] });
+      // 5. Update the live app state.
+      const restoredWs = (d.workspaces || []).map(w => ({
+        id: w.id, name: w.name || 'Workspace', nodes: w.nodes || [], edges: w.edges || [],
+        groups: computeLayout(w.groups || [], w.nodes || []), pins: w.pins || [], images: w.images || []
+      }));
+      setWorkspaces(restoredWs);
+      setActiveTab(d.meta.activeTab || (restoredWs[0] && restoredWs[0].id) || '');
+      setNextId(d.meta.nextId || 10);
+      setTasks(normalizeTasks(d.tasks || []));
+      setTaskGroups((d.taskGroups && d.taskGroups.length) ? d.taskGroups : [{ id: 'inbox', name: 'Inbox', sortOrder: 0, color: 'slate' }]);
+      setReminders(d.meta.reminders && d.meta.reminders.length ? d.meta.reminders : DEFAULT_REMINDERS);
+      setPinGroups(d.meta.pinGroups || []);
+      // 6. Push the restored version to the cloud immediately.
+      pushDirtyNow();
+      setShowHistory(false);
+      setConfirmRestoreId(null);
+      setFreshnessToast({ device: 'version history', at: Date.now(), reason: 'restored' });
+    } catch (e) {
+      setErrorMessage('Restore failed: ' + (e && e.message ? e.message : 'unknown error'));
+    } finally {
+      setHistoryBusy(false);
+    }
+  }, [pushDirtyNow]);
+
+  // Register the conflict handler so transactional writes can surface conflicts.
+  useEffect(() => {
+    registerConflictHandler((info) => {
+      setPendingConflicts(prev => prev.some(c => c.path === info.path) ? prev : [...prev, info]);
+    });
+    return () => registerConflictHandler(null);
+  }, []);
+
+  // After init: surface any conflicts detected during the load, and prompt for
+  // a device name on first run of an unrecognized device.
+  useEffect(() => {
+    if (!initialized) return;
+    if (pendingLoadConflictsRef.current.length > 0) {
+      const loaded = pendingLoadConflictsRef.current;
+      pendingLoadConflictsRef.current = [];
+      setPendingConflicts(prev => {
+        const merged = [...prev];
+        for (const c of loaded) if (!merged.some(x => x.path === c.path)) merged.push(c);
+        return merged;
+      });
+    }
+    if (deviceNeedsNaming()) setShowDevicePicker(true);
+  }, [initialized]);
+
+  // Return-check wiring: activity tracking, visibility/focus/online, wake
+  // detection (heartbeat time-jump), and a background version poll.
+  useEffect(() => {
+    if (!initialized) return;
+    const recordActivity = () => { lastActivityRef.current = Date.now(); };
+    const activityEvents = ['pointerdown', 'keydown', 'wheel', 'touchstart'];
+    activityEvents.forEach(ev => window.addEventListener(ev, recordActivity, { passive: true }));
+
+    // On return/focus/reconnect: push our pending edits (don't wait for the
+    // throttled timer) AND pull any newer server data.
+    const onVisible = () => { if (document.visibilityState === 'visible') { pushDirtyNow(); runFreshnessCheck('return'); } };
+    const onFocus = () => { pushDirtyNow(); runFreshnessCheck('focus'); };
+    const onOnline = () => { pushDirtyNow(); runFreshnessCheck('online'); };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
+
+    const HEARTBEAT_MS = 20000;
+    const POLL_MS = 45000;
+    let lastPoll = Date.now();
+    heartbeatRef.current = Date.now();
+    const interval = setInterval(() => {
+      const now = Date.now();
+      const gap = now - heartbeatRef.current;
+      heartbeatRef.current = now;
+      // A gap far larger than the heartbeat means the device was asleep/suspended.
+      if (gap > HEARTBEAT_MS * 3) {
+        pushDirtyNow();
+        runFreshnessCheck('wake');
+        lastPoll = now;
+        return;
+      }
+      if (now - lastPoll >= POLL_MS && document.visibilityState === 'visible') {
+        lastPoll = now;
+        runFreshnessCheck('poll');
+      }
+      // Safety net: if edits are still un-uploaded (e.g. the debounce timer was
+      // throttled), push them on the next heartbeat while the tab is visible.
+      if (document.visibilityState === 'visible') {
+        pushDirtyNow();
+        // Auto version snapshot (throttled to ~10 min, only after a real sync).
+        maybeSnapshot(activeProjectIdRef.current, 'auto').catch(() => {});
+      }
+    }, HEARTBEAT_MS);
+
+    return () => {
+      activityEvents.forEach(ev => window.removeEventListener(ev, recordActivity));
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
+      clearInterval(interval);
+    };
+  }, [initialized, runFreshnessCheck, pushDirtyNow]);
+
+  // Save a losing copy so a conflict resolution can NEVER lose data. Phase 3
+  // will surface these in a history UI; for now they live in localStorage.
+  const saveConflictBackup = useCallback((conflict) => {
+    try {
+      const key = 'cm-conflict-backups';
+      const list = JSON.parse(localStorage.getItem(key) || '[]');
+      const now = new Date();
+      const p = (n) => String(n).padStart(2, '0');
+      const stamp = `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}_${p(now.getHours())}-${p(now.getMinutes())}-${p(now.getSeconds())}`;
+      list.push({
+        stamp, device: getDeviceLabel(), path: conflict.path, kind: conflict.kind,
+        localData: conflict.localData || null, serverData: conflict.serverData || null, savedAt: Date.now()
+      });
+      while (list.length > 30) list.shift();
+      localStorage.setItem(key, JSON.stringify(list));
+    } catch { /* ignore */ }
+  }, []);
+
+  // Resolve a per-document conflict. Both copies always survive (the loser is
+  // backed up first). 'cloud' keeps the server version; 'mine' overwrites cloud.
+  const resolveConflict = useCallback(async (conflict, choice) => {
+    saveConflictBackup(conflict);
+    const { path, kind, projectId, workspaceId, serverRev, serverData } = conflict;
+    if (choice === 'cloud') {
+      if (kind === 'workspace') {
+        adoptServerWorkspace(projectId, workspaceId, serverData);
+      } else if (kind === 'tasks') {
+        const t = { tasks: serverData.tasks || [], taskGroups: serverData.taskGroups || [] };
+        saveTasks(projectId, t);
+        seedSyncState(tasksPath(projectId), serverRev, t);
+        if (projectId === activeProjectIdRef.current) { suppressTasksDirtyRef.current = true; setTasks(normalizeTasks(t.tasks)); setTaskGroups(t.taskGroups); }
+      } else if (kind === 'meta') {
+        const local = loadProjectMeta(projectId) || {};
+        const merged = { ...local, ...serverData, workspaceIds: local.workspaceIds, password: local.password };
+        saveProjectMeta(projectId, merged);
+        seedSyncState(metaPath(projectId), serverRev, null);
+      }
+    } else { // 'mine'
+      rebaseDirty(path, serverRev);
+      if (isFirebaseConfigured()) {
+        if (kind === 'workspace') saveWorkspaceToFirestore(projectId, workspaceId, loadWorkspaceFromLocal(projectId, workspaceId)).catch(() => {});
+        else if (kind === 'tasks') saveTasksToFirestore(projectId, loadTasks(projectId) || { tasks: [], taskGroups: [] }).catch(() => {});
+        else if (kind === 'meta') saveProjectToFirestore(projectId, loadProjectMeta(projectId)).catch(() => {});
+      }
+    }
+    setPendingConflicts(prev => prev.filter(c => c.path !== path));
+  }, [adoptServerWorkspace, saveConflictBackup]);
+
+  // Auto-dismiss the freshness toast after a few seconds.
+  useEffect(() => {
+    if (!freshnessToast) return;
+    const t = setTimeout(() => setFreshnessToast(null), 6000);
+    return () => clearTimeout(t);
+  }, [freshnessToast]);
+
+  // --- Phase 2: online/offline tracking for the status chip ---
+  useEffect(() => {
+    const goOnline = () => setIsOnline(true);
+    const goOffline = () => setIsOnline(false);
+    window.addEventListener('online', goOnline);
+    window.addEventListener('offline', goOffline);
+    return () => {
+      window.removeEventListener('online', goOnline);
+      window.removeEventListener('offline', goOffline);
+    };
+  }, []);
+
+  // --- Phase 2: periodic tick so "saved N min ago" stays fresh without edits ---
+  useEffect(() => {
+    const id = setInterval(() => setNowTick(t => (t + 1) % 100000), 15000);
+    return () => clearInterval(id);
+  }, []);
+
+  // --- Retry Queue: process on init and on 'online' event ---
+  useEffect(() => {
+    if (!initialized) return;
+    // Process any queued failed writes after successful init
+    processRetryQueue();
+
+    const handleOnline = () => {
+      console.info('[PersistenceService] Browser is online, processing retry queue...');
+      processRetryQueue();
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [initialized]);
 
   // --- Timer Countdown Effect ---
   useEffect(() => {
@@ -1209,6 +1794,46 @@ export default function WorkflowApp() {
     if (!isMultiTab) setShowMultiTabTooltip(false);
   }, [isMultiTab]);
 
+  // --- Flush pending Firestore writes on tab close or hide ---
+  // Ensures debounced 3s server saves are not lost when the user navigates away.
+  useEffect(() => {
+    const DIRTY_FLAG_KEY = 'cm-dirty-flag';
+
+    const handleBeforeUnload = () => {
+      // Set dirty flag BEFORE flushing so that if flush is killed mid-flight,
+      // the next session knows data may be stale and can re-sync.
+      localStorage.setItem(DIRTY_FLAG_KEY, String(Date.now()));
+      try {
+        flushPendingServerSaves().then(() => {
+          localStorage.removeItem(DIRTY_FLAG_KEY);
+        });
+      } catch {
+        // Best-effort flush; if it throws synchronously the dirty flag remains set
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        localStorage.setItem(DIRTY_FLAG_KEY, String(Date.now()));
+        try {
+          flushPendingServerSaves().then(() => {
+            localStorage.removeItem(DIRTY_FLAG_KEY);
+          });
+        } catch {
+          // Best-effort flush
+        }
+      }
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, []);
+
   // --- Export Reminder Breathing Animation (every 5 minutes) ---
   const exportBreathTimeoutRef = useRef(null);
   useEffect(() => {
@@ -1229,148 +1854,222 @@ export default function WorkflowApp() {
     projectsRef.current = projects;
   }, [projects]);
 
-  // --- Three independent debounced autosave useEffects ---
-  // (a) Workspace autosave (300ms): watches [workspaces, activeTab]
-  // NOTE (stale closure risk): The cleanup cancels the debounced callback when activeProjectId
-  // changes, and the eager meta commit below only fires when activeProjectId actually changes
-  // (guarded by prevActiveProjectIdRef). switchProject/cycleToProject explicitly persist the old
-  // project before switching, so the stale closure race is mitigated. Any new code path that
-  // changes activeProjectId must also pre-persist the old project to avoid data loss.
+  // --- Three independent autosave useEffects (REFACTORED) ---
+  // Each effect now:
+  //   (a) Immediately saves to localStorage on every state change (no debounce)
+  //   (b) Schedules a 3-second debounced Firestore save via serverSaver refs
+  //
+  // (a) Workspace autosave: watches [workspaces, activeTab]
+  // NOTE (stale closure risk): switchProject/cycleToProject explicitly persist the old
+  // project before switching, so the stale closure race is mitigated.
   useEffect(() => {
     if (!initialized || !activeProjectId) return;
     if (isPreviewMode) return; // No saves in Preview Mode
-    debouncedWorkspaceSaverRef.current(() => {
-      const currentWorkspaces = workspaces;
-      const prevWorkspaces = prevWorkspacesRef.current;
-      const projMeta = loadProjectMeta(activeProjectId);
-      // Save only workspaces whose reference changed (or all if no previous state)
-      let anyChanged = false;
-      for (const ws of currentWorkspaces) {
-        const prevWs = prevWorkspaces ? prevWorkspaces.find(pw => pw.id === ws.id) : null;
-        if (prevWs === ws && prevWorkspaces) continue; // reference unchanged, skip
-        anyChanged = true;
-        const wsData = {
-          id: ws.id,
-          name: ws.name || 'Workspace',
-          nodes: ws.nodes || [],
-          edges: ws.edges || [],
-          groups: ws.groups || [],
-          pins: ws.pins || [],
-          // Strip blob: URLs from images before persisting (they are session-only)
-          images: (ws.images || []).map(im => {
-            const isBlobUrl = im.url && im.url.startsWith('blob:');
-            if (isBlobUrl && im.src) {
-              // Has base64 fallback - strip the blob URL, keep src
-              const { url, ...rest } = im;
-              return rest;
-            }
-            if (isBlobUrl && !im.src) {
-              // Blob URL without fallback (shouldn't happen, but guard against it)
-              return { ...im, url: undefined };
-            }
-            return im;
-          }),
-          lastModified: Date.now()
-        };
-        saveWorkspaceToLocal(activeProjectId, ws.id, wsData);
-        // Fire-and-forget Firestore save
-        if (isFirebaseConfigured()) {
-          saveWorkspaceToFirestore(activeProjectId, ws.id, wsData).catch(() => {});
-        }
+
+    // --- IMMEDIATE localStorage save ---
+    const currentWorkspaces = workspaces;
+    const prevWorkspaces = prevWorkspacesRef.current;
+    const projMeta = loadProjectMeta(activeProjectId);
+    let anyChanged = false;
+    for (const ws of currentWorkspaces) {
+      const prevWs = prevWorkspaces ? prevWorkspaces.find(pw => pw.id === ws.id) : null;
+      if (prevWs === ws && prevWorkspaces) continue; // reference unchanged, skip
+      // If this workspace was just adopted from the server, this state change is
+      // NOT a user edit - don't mark it dirty or re-stamp its editing device.
+      // Its local body + sync-state were already set correctly by adoption.
+      if (suppressWsDirtyRef.current.has(ws.id)) {
+        suppressWsDirtyRef.current.delete(ws.id);
+        continue;
       }
-      // Update project metadata with activeTab and workspaceIds
-      if (projMeta && anyChanged) {
-        const updatedMeta = { ...projMeta, activeTab, workspaceIds: currentWorkspaces.map(ws => ws.id), lastModified: Date.now() };
-        saveProjectMeta(activeProjectId, updatedMeta);
-        if (isFirebaseConfigured()) {
-          saveProjectToFirestore(activeProjectId, updatedMeta)
-            .then((success) => setSyncStatus(success ? 'synced' : 'error'))
-            .catch(() => setSyncStatus('error'));
-        }
-      }
-      // Update in-memory projects
-      if (anyChanged) {
-        setProjects(prev => prev.map(p => p.id === activeProjectId
-          ? { ...p, workspaces: currentWorkspaces, activeTab, lastModified: Date.now() }
-          : p
-        ));
-      }
-      // Persist meta/userMeta inside the debounced closure to avoid per-keystroke Firestore writes
-      const meta = loadMeta();
-      if (meta) {
-        saveMeta({ ...meta, activeProjectId });
-      }
-      if (isFirebaseConfigured()) {
+      anyChanged = true;
+      // Server owns the revision number now; local data carries no revision.
+      const wsData = {
+        id: ws.id,
+        name: ws.name || 'Workspace',
+        nodes: ws.nodes || [],
+        edges: ws.edges || [],
+        groups: ws.groups || [],
+        pins: ws.pins || [],
+        images: sanitizeWorkspaceImages(ws.images),
+        lastModified: Date.now(),
+        lastEditedByDevice: getDeviceLabel()
+      };
+      saveWorkspaceToLocal(activeProjectId, ws.id, wsData);
+      // Mark this workspace dirty so the transactional writer knows we have
+      // un-uploaded edits (and the return-check won't silently discard them).
+      markDirty(wsPath(activeProjectId, ws.id), wsData);
+    }
+    if (projMeta && anyChanged) {
+      // NOTE: workspaceIds is kept in the LOCAL projMeta only. It is never sent
+      // to Firestore by saveProjectToFirestore (delta-managed via arrayUnion).
+      const updatedMeta = { ...projMeta, activeTab, workspaceIds: currentWorkspaces.map(ws => ws.id), lastModified: Date.now() };
+      saveProjectMeta(activeProjectId, updatedMeta);
+      markDirty(metaPath(activeProjectId), { activeTab, nextId: updatedMeta.nextId, reminders: updatedMeta.reminders || [], pinGroups: updatedMeta.pinGroups || [] });
+    }
+    if (anyChanged) {
+      setProjects(prev => prev.map(p => p.id === activeProjectId
+        ? { ...p, workspaces: currentWorkspaces, activeTab, lastModified: Date.now() }
+        : p
+      ));
+    }
+    const meta = loadMeta();
+    if (meta) {
+      saveMeta({ ...meta, activeProjectId });
+    }
+    prevWorkspacesRef.current = currentWorkspaces;
+
+    // --- Guard: skip Firestore write-back on the first run after init ---
+    // After init() loads data from Firestore/localStorage, the autosave fires because
+    // prevWorkspacesRef was null, causing anyChanged=true. Uploading this unchanged
+    // data back to Firestore is wasteful and can cause issues. Skip the server save
+    // on this first run; localStorage writes above are harmless (same data).
+    if (justInitializedRef.current) {
+      justInitializedRef.current = false;
+      return;
+    }
+
+    // --- DEBOUNCED (3s) Firestore save ---
+    // Read from localStorage inside the callback to avoid stale closure issues.
+    // By the time this callback fires, localStorage already has the latest state
+    // (written synchronously above), so we always upload the freshest data.
+    if (isFirebaseConfigured() && anyChanged && firestoreLoadSucceededRef.current) {
+      serverWorkspaceSaverRef.current.schedule(() => {
+        const currentProjectId = activeProjectIdRef.current;
         setSyncStatus('syncing');
-        saveUserMeta({ activeProjectId, defaultProjectId }).catch(() => {});
-      }
-      // Update previous workspaces ref after successful save
-      prevWorkspacesRef.current = currentWorkspaces;
-      if (!isFirebaseConfigured()) setSyncStatus('synced');
-    });
+        const freshProjMeta = loadProjectMeta(currentProjectId);
+        const wsIds = freshProjMeta?.workspaceIds || [];
+        const wsPromises = [];
+        for (const wsId of wsIds) {
+          // Only upload workspaces with un-uploaded local edits (dirty). Clean
+          // workspaces are already identical on the server - skipping them avoids
+          // needless revision bumps and Firestore writes.
+          if (!isDirty(wsPath(currentProjectId, wsId))) continue;
+          const wsData = loadWorkspaceFromLocal(currentProjectId, wsId);
+          if (wsData) {
+            wsPromises.push(saveWorkspaceToFirestore(currentProjectId, wsId, wsData));
+          }
+        }
+        // Upload project metadata only when dirty (workspaceIds is stripped inside).
+        const metaPromise = (freshProjMeta && isDirty(metaPath(currentProjectId)))
+          ? saveProjectToFirestore(currentProjectId, { ...freshProjMeta, lastModified: Date.now() })
+          : Promise.resolve(true);
+        // Read defaultProjectId from localStorage to avoid stale closure capture
+        const freshMeta = loadMeta();
+        const currentDefaultProjectId = (freshMeta && freshMeta.defaultProjectId) || currentProjectId;
+        const userMetaPromise = saveUserMeta({ activeProjectId: currentProjectId, defaultProjectId: currentDefaultProjectId });
+        return Promise.all([...wsPromises, metaPromise, userMetaPromise])
+          .then(results => {
+            const allOk = results.every(r => r !== false);
+            setSyncStatus(allOk ? 'synced' : 'error');
+          })
+          .catch(() => setSyncStatus('error'));
+      });
+    }
+    if (!isFirebaseConfigured() && anyChanged) setSyncStatus('synced');
+
     // Track activeProjectId changes - reset workspace tracking on project switch
     if (prevActiveProjectIdRef.current !== activeProjectId) {
       prevWorkspacesRef.current = null; // force full save on project switch
       prevActiveProjectIdRef.current = activeProjectId;
     }
-    return () => debouncedWorkspaceSaverRef.current.cancel();
+    return () => serverWorkspaceSaverRef.current.cancel();
   }, [workspaces, activeTab, initialized, activeProjectId]);
 
-  // (b) Task autosave (500ms): watches [tasks, taskGroups]
+  // (b) Task autosave: watches [tasks, taskGroups]
   useEffect(() => {
     if (!initialized || !activeProjectId) return;
     if (isPreviewMode) return; // No saves in Preview Mode
-    debouncedTaskSaverRef.current(() => {
-      const tasksData = { tasks, taskGroups };
-      saveTasks(activeProjectId, tasksData);
-      // Update lastModified on project metadata
-      const projMeta = loadProjectMeta(activeProjectId);
-      if (projMeta) {
-        const updatedMeta = { ...projMeta, lastModified: Date.now() };
-        saveProjectMeta(activeProjectId, updatedMeta);
-        if (isFirebaseConfigured()) {
-          saveProjectToFirestore(activeProjectId, updatedMeta).catch(() => {});
-        }
-      }
-      // Fire-and-forget Firestore save
-      if (isFirebaseConfigured()) {
+
+    // --- IMMEDIATE localStorage save ---
+    const tasksData = { tasks, taskGroups };
+    saveTasks(activeProjectId, tasksData);
+    const projMeta = loadProjectMeta(activeProjectId);
+    if (projMeta) {
+      const updatedMeta = { ...projMeta, lastModified: Date.now() };
+      saveProjectMeta(activeProjectId, updatedMeta);
+    }
+    setProjects(prev => prev.map(p => p.id === activeProjectId
+      ? { ...p, tasks, taskGroups, lastModified: Date.now() }
+      : p
+    ));
+
+    // Skip the first post-init run so loaded tasks are not re-uploaded/dirtied.
+    if (taskAutosaveFirstRunRef.current) {
+      taskAutosaveFirstRunRef.current = false;
+      return;
+    }
+    // If tasks were just adopted from the server (conflict resolution), this
+    // state change is not a user edit - don't re-mark dirty or re-upload.
+    if (suppressTasksDirtyRef.current) {
+      suppressTasksDirtyRef.current = false;
+      return;
+    }
+    // Mark tasks dirty (real user change).
+    markDirty(tasksPath(activeProjectId), tasksData);
+
+    // --- DEBOUNCED (3s) Firestore save ---
+    if (isFirebaseConfigured() && firestoreLoadSucceededRef.current) {
+      serverTaskSaverRef.current.schedule(() => {
+        const currentProjectId = activeProjectIdRef.current;
         setSyncStatus('syncing');
-        saveTasksToFirestore(activeProjectId, tasksData)
-          .then((success) => setSyncStatus(success ? 'synced' : 'error'))
+        const projMetaForServer = loadProjectMeta(currentProjectId);
+        // Read fresh tasks from localStorage to avoid stale closure
+        const freshTasksData = loadTasks(currentProjectId) || { tasks: [], taskGroups: [] };
+        const taskPromise = isDirty(tasksPath(currentProjectId))
+          ? saveTasksToFirestore(currentProjectId, freshTasksData)
+          : Promise.resolve(true);
+        const metaPromise = (projMetaForServer && isDirty(metaPath(currentProjectId)))
+          ? saveProjectToFirestore(currentProjectId, { ...projMetaForServer, lastModified: Date.now() })
+          : Promise.resolve(true);
+        return Promise.all([taskPromise, metaPromise])
+          .then(results => {
+            const allOk = results.every(r => r !== false);
+            setSyncStatus(allOk ? 'synced' : 'error');
+          })
           .catch(() => setSyncStatus('error'));
-      }
-      // Update in-memory projects
-      setProjects(prev => prev.map(p => p.id === activeProjectId
-        ? { ...p, tasks, taskGroups, lastModified: Date.now() }
-        : p
-      ));
-    });
-    return () => debouncedTaskSaverRef.current.cancel();
+      });
+    }
+    return () => serverTaskSaverRef.current.cancel();
   }, [tasks, taskGroups, initialized, activeProjectId]);
 
-  // (c) Metadata autosave (200ms): watches [nextId, reminders]
+  // (c) Metadata autosave: watches [nextId, reminders, pinGroups]
   useEffect(() => {
     if (!initialized || !activeProjectId) return;
     if (isPreviewMode) return; // No saves in Preview Mode
-    debouncedMetaSaverRef.current(() => {
-      const projMeta = loadProjectMeta(activeProjectId);
-      if (projMeta) {
-        const updatedMeta = { ...projMeta, nextId, reminders, pinGroups, lastModified: Date.now() };
-        saveProjectMeta(activeProjectId, updatedMeta);
-        if (isFirebaseConfigured()) {
-          setSyncStatus('syncing');
-          saveProjectToFirestore(activeProjectId, updatedMeta)
-            .then((success) => setSyncStatus(success ? 'synced' : 'error'))
-            .catch(() => setSyncStatus('error'));
-        }
-      }
-      // Update in-memory projects
-      setProjects(prev => prev.map(p => p.id === activeProjectId
-        ? { ...p, nextId, reminders, pinGroups, lastModified: Date.now() }
-        : p
-      ));
-    });
-    return () => debouncedMetaSaverRef.current.cancel();
+
+    // --- IMMEDIATE localStorage save ---
+    const projMeta = loadProjectMeta(activeProjectId);
+    if (projMeta) {
+      const updatedMeta = { ...projMeta, nextId, reminders, pinGroups, lastModified: Date.now() };
+      saveProjectMeta(activeProjectId, updatedMeta);
+    }
+    setProjects(prev => prev.map(p => p.id === activeProjectId
+      ? { ...p, nextId, reminders, pinGroups, lastModified: Date.now() }
+      : p
+    ));
+
+    // Skip the first post-init run so loaded metadata is not re-uploaded/dirtied.
+    if (metaAutosaveFirstRunRef.current) {
+      metaAutosaveFirstRunRef.current = false;
+      return;
+    }
+    // Mark project metadata dirty (real user change to nextId/reminders/pinGroups).
+    markDirty(metaPath(activeProjectId), { nextId, reminders: reminders || [], pinGroups: pinGroups || [] });
+
+    // --- DEBOUNCED (3s) Firestore save ---
+    if (isFirebaseConfigured() && firestoreLoadSucceededRef.current) {
+      serverMetaSaverRef.current.schedule(() => {
+        const currentProjectId = activeProjectIdRef.current;
+        setSyncStatus('syncing');
+        // Read fresh metadata from localStorage to avoid stale closure
+        const projMetaForServer = loadProjectMeta(currentProjectId);
+        if (!projMetaForServer || !isDirty(metaPath(currentProjectId))) return Promise.resolve();
+        return saveProjectToFirestore(currentProjectId, { ...projMetaForServer, lastModified: Date.now() })
+          .then((success) => setSyncStatus(success ? 'synced' : 'error'))
+          .catch(() => setSyncStatus('error'));
+      });
+    }
+    return () => serverMetaSaverRef.current.cancel();
   }, [nextId, reminders, pinGroups, initialized, activeProjectId]);
 
   // Password save effect
@@ -1526,10 +2225,10 @@ export default function WorkflowApp() {
         setOpenLinkPicker(null);
         setSelectedNodeIds([]);
         setMobileSheet(null);
-        // Cancel any pending debounced saves to prevent writes in Preview Mode
-        debouncedWorkspaceSaverRef.current.cancel();
-        debouncedTaskSaverRef.current.cancel();
-        debouncedMetaSaverRef.current.cancel();
+        // Cancel any pending debounced server saves to prevent writes in Preview Mode
+        serverWorkspaceSaverRef.current.cancel();
+        serverTaskSaverRef.current.cancel();
+        serverMetaSaverRef.current.cancel();
         return true;
       } else {
         return false;
@@ -2681,9 +3380,21 @@ export default function WorkflowApp() {
 
 
   // --- Workspace (Tab) Operations ---
-  const addWorkspace = () => {
+  const addWorkspace = async () => {
     if (isPreviewMode) return;
     takeSnapshot();
+
+    // Flush pending Firestore writes before switching to the new tab
+    if (isFirebaseConfigured()) {
+      setSyncStatus('syncing');
+      try {
+        await flushPendingServerSaves();
+        setSyncStatus('synced');
+      } catch {
+        setSyncStatus('error');
+      }
+    }
+
     const newId = generateId();
     setWorkspaces(prev => [...prev, { id: newId, name: `Map Phase ${prev.length + 1}`, nodes: [], edges: [], groups: [] }]);
     setActiveTab(newId);
@@ -2694,16 +3405,27 @@ export default function WorkflowApp() {
     if (projMeta) {
       const updatedIds = [...(projMeta.workspaceIds || []), newId];
       saveProjectMeta(activeProjectId, { ...projMeta, workspaceIds: updatedIds });
-      if (isFirebaseConfigured()) saveProjectToFirestore(activeProjectId, { ...projMeta, workspaceIds: updatedIds }).catch(() => {});
+      if (isFirebaseConfigured()) addWorkspaceIdToFirestore(activeProjectId, newId).catch(() => {});
     }
     if (isFirebaseConfigured()) saveWorkspaceToFirestore(activeProjectId, newId, { id: newId, name: `Map Phase ${workspaces.length + 1}`, nodes: [], edges: [], groups: [], pins: [], images: [], lastModified: Date.now() }).catch(() => {});
   };
 
-  const deleteWorkspace = (id, e) => {
+  const deleteWorkspace = async (id, e) => {
     if (isPreviewMode) { e.stopPropagation(); return; }
     e.stopPropagation();
     if (workspaces.length <= 1) return;
     takeSnapshot();
+
+    // Flush pending Firestore writes before switching away
+    if (activeTab === id && isFirebaseConfigured()) {
+      setSyncStatus('syncing');
+      try {
+        await flushPendingServerSaves();
+        setSyncStatus('synced');
+      } catch {
+        setSyncStatus('error');
+      }
+    }
 
     // Convert tasks linked to pins in this workspace to unassigned
     const wsToDelete = workspaces.find(w => w.id === id);
@@ -2725,8 +3447,16 @@ export default function WorkflowApp() {
 
     // Remove from localStorage and Firestore
     removeWorkspaceLocal(activeProjectId, id);
+    const projMeta = loadProjectMeta(activeProjectId);
+    if (projMeta) {
+      const updatedIds = (projMeta.workspaceIds || []).filter(wsId => wsId !== id);
+      saveProjectMeta(activeProjectId, { ...projMeta, workspaceIds: updatedIds });
+    }
+    // Safe delete: writes a tombstone, deletes the workspace DOCUMENT first, then
+    // removes the ID from the list - so an interruption can never resurrect it and
+    // reconcile will not re-attach an intentionally deleted workspace.
     if (isFirebaseConfigured()) {
-      deleteWorkspaceFromFirestore(activeProjectId, id).catch(() => {});
+      deleteWorkspaceSafely(activeProjectId, id).catch(() => {});
     }
 
     setWorkspaces(prev => prev.filter(w => w.id !== id));
@@ -2827,7 +3557,9 @@ export default function WorkflowApp() {
     if (projMeta) {
       const updatedIds = [...(projMeta.workspaceIds || []), newWsId];
       saveProjectMeta(activeProjectId, { ...projMeta, workspaceIds: updatedIds });
-      if (isFirebaseConfigured()) saveProjectToFirestore(activeProjectId, { ...projMeta, workspaceIds: updatedIds }).catch(() => {});
+      // Register the new workspace ID atomically (saveProjectToFirestore no longer
+      // writes the list). arrayUnion cannot drop other devices' workspaces.
+      if (isFirebaseConfigured()) addWorkspaceIdToFirestore(activeProjectId, newWsId).catch(() => {});
     }
     if (isFirebaseConfigured()) saveWorkspaceToFirestore(activeProjectId, newWsId, { id: newWsId, name: newWorkspace.name, nodes: newWorkspace.nodes || [], edges: newWorkspace.edges || [], groups: newWorkspace.groups || [], pins: newWorkspace.pins || [], images: newWorkspace.images || [], lastModified: Date.now() }).catch(() => {});
 
@@ -2930,7 +3662,8 @@ export default function WorkflowApp() {
     saveMeta(meta);
     // Fire-and-forget Firestore
     if (isFirebaseConfigured()) {
-      saveProjectToFirestore(newProj.id, { id: newProj.id, name: newProj.name, description: newProj.description, thumbnail: newProj.thumbnail, lastModified: newProj.lastModified, workspaceIds: [wsId], activeTab: wsId, nextId: 10, reminders: [] }).catch(() => {});
+      saveProjectToFirestore(newProj.id, { id: newProj.id, name: newProj.name, description: newProj.description, thumbnail: newProj.thumbnail, lastModified: newProj.lastModified, activeTab: wsId, nextId: 10, reminders: [] }).catch(() => {});
+      ensureWorkspaceIds(newProj.id, [wsId]).catch(() => {});
       saveWorkspaceToFirestore(newProj.id, wsId, { id: wsId, name: 'Workspace 1', nodes: [], edges: [], groups: [], pins: [], images: [], lastModified: Date.now() }).catch(() => {});
       saveTasksToFirestore(newProj.id, { tasks: [], taskGroups: [] }).catch(() => {});
     }
@@ -3265,7 +3998,8 @@ export default function WorkflowApp() {
     saveTasks(newProjId, { tasks: newProj.tasks || [], taskGroups: newProj.taskGroups || [] });
     // Fire-and-forget Firestore
     if (isFirebaseConfigured()) {
-      saveProjectToFirestore(newProjId, { id: newProjId, name: newProj.name, description: newProj.description || '', thumbnail: newProj.thumbnail || null, lastModified: newProj.lastModified, workspaceIds: wsIds, activeTab: newProj.activeTab, nextId: newProj.nextId || 10, reminders: newProj.reminders || [] }).catch(() => {});
+      saveProjectToFirestore(newProjId, { id: newProjId, name: newProj.name, description: newProj.description || '', thumbnail: newProj.thumbnail || null, lastModified: newProj.lastModified, activeTab: newProj.activeTab, nextId: newProj.nextId || 10, reminders: newProj.reminders || [] }).catch(() => {});
+      ensureWorkspaceIds(newProjId, wsIds).catch(() => {});
       for (const ws of newWorkspaces) {
         saveWorkspaceToFirestore(newProjId, ws.id, { id: ws.id, name: ws.name || 'Workspace', nodes: ws.nodes || [], edges: ws.edges || [], groups: ws.groups || [], pins: ws.pins || [], images: ws.images || [], lastModified: Date.now() }).catch(() => {});
       }
@@ -3347,6 +4081,19 @@ export default function WorkflowApp() {
     if (days < 7) return `Modified ${days}d ago`;
     const date = new Date(timestamp);
     return `Modified ${date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`;
+  };
+
+  // Compact relative-time formatter for the sync chip/popover ("2m ago").
+  const formatAgo = (ts) => {
+    if (!ts) return '';
+    const diff = Date.now() - ts;
+    const m = Math.floor(diff / 60000);
+    const h = Math.floor(diff / 3600000);
+    const d = Math.floor(diff / 86400000);
+    if (diff < 45000) return 'just now';
+    if (m < 60) return `${m}m ago`;
+    if (h < 24) return `${h}h ago`;
+    return `${d}d ago`;
   };
 
   const deleteProject = async (targetId) => {
@@ -3484,6 +4231,53 @@ export default function WorkflowApp() {
     setProjectError('');
   };
 
+  // --- Canvas Switch Handler (force-saves before switching) ---
+  const handleCanvasSwitch = useCallback(async (targetWorkspaceId) => {
+    if (targetWorkspaceId === activeTabRef.current) return;
+
+    // 1. Immediately save the active workspace to localStorage (the one being switched away from)
+    const activeWs = workspaces.find(ws => ws.id === activeTabRef.current);
+    if (activeWs) {
+      const wsData = {
+        id: activeWs.id,
+        name: activeWs.name || 'Workspace',
+        nodes: activeWs.nodes || [],
+        edges: activeWs.edges || [],
+        groups: activeWs.groups || [],
+        pins: activeWs.pins || [],
+        images: sanitizeWorkspaceImages(activeWs.images),
+        lastModified: Date.now()
+      };
+      saveWorkspaceToLocal(activeProjectId, activeWs.id, wsData);
+    }
+
+    // 2. Flush pending Firestore debounce timers (await the server write)
+    if (isFirebaseConfigured()) {
+      setSyncStatus('syncing');
+      try {
+        await flushPendingServerSaves();
+        setSyncStatus('synced');
+      } catch {
+        setSyncStatus('error');
+      }
+    }
+
+    // 3. Switch to target workspace
+    setActiveTab(targetWorkspaceId);
+  }, [workspaces, activeProjectId]);
+
+  // --- Manual Server Sync Handler ---
+  const handleManualServerSync = useCallback(async () => {
+    if (!isFirebaseConfigured() || !activeProjectId) return;
+    setSyncStatus('syncing');
+    try {
+      const success = await manualServerSync(activeProjectId);
+      setSyncStatus(success ? 'synced' : 'error');
+    } catch {
+      setSyncStatus('error');
+    }
+  }, [activeProjectId]);
+
   // --- Import / Export ---
   const exportData = () => {
     if (import.meta.env.DEV) validateWorkspaces(workspaces, 'before exportData', tasks);
@@ -3492,7 +4286,15 @@ export default function WorkflowApp() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `thoughtflow-${new Date().toISOString().slice(0,10)}.json`;
+    // Use ProjectName_YYYY-MM-DD_HH-mm-ss.json format (consistent LOCAL clock,
+    // with seconds so two exports moments apart never share a filename).
+    const activeProject = projects.find(p => p.id === activeProjectId);
+    const projectName = (activeProject?.name || 'Project').replace(/[^a-zA-Z0-9_\-]/g, '_').replace(/_+/g, '_');
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const timeStr = `${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+    a.download = `${projectName}_${dateStr}_${timeStr}.json`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -3658,7 +4460,8 @@ export default function WorkflowApp() {
               saveTasks(proj.id, { tasks: proj.tasks || [], taskGroups: proj.taskGroups || [] });
               // Fire-and-forget Firestore sync
               if (isFirebaseConfigured()) {
-                saveProjectToFirestore(proj.id, { id: proj.id, name: proj.name || 'Untitled', description: proj.description || '', thumbnail: proj.thumbnail || null, lastModified: proj.lastModified || Date.now(), workspaceIds: wsIds, activeTab: proj.activeTab || wsIds[0] || '', nextId: proj.nextId || 1, reminders: proj.reminders || [] }).catch(() => {});
+                saveProjectToFirestore(proj.id, { id: proj.id, name: proj.name || 'Untitled', description: proj.description || '', thumbnail: proj.thumbnail || null, lastModified: proj.lastModified || Date.now(), activeTab: proj.activeTab || wsIds[0] || '', nextId: proj.nextId || 1, reminders: proj.reminders || [] }).catch(() => {});
+                ensureWorkspaceIds(proj.id, wsIds).catch(() => {});
                 for (const ws of (proj.workspaces || [])) {
                   saveWorkspaceToFirestore(proj.id, ws.id, { id: ws.id, name: ws.name || 'Workspace', nodes: ws.nodes || [], edges: ws.edges || [], groups: ws.groups || [], pins: ws.pins || [], images: ws.images || [], lastModified: Date.now() }).catch(() => {});
                 }
@@ -5803,7 +6606,7 @@ export default function WorkflowApp() {
                   {workspaces.map(ws => (
                     <button
                       key={ws.id}
-                      onClick={() => { setActiveTab(ws.id); setShowWorkspaceDropdown(false); }}
+                      onClick={() => { handleCanvasSwitch(ws.id); setShowWorkspaceDropdown(false); }}
                       className={`w-full flex items-center px-4 py-2.5 text-sm font-medium transition-colors ${
                         activeTab === ws.id 
                           ? 'bg-indigo-50 text-indigo-700' 
@@ -5854,38 +6657,140 @@ export default function WorkflowApp() {
         </div>
 
         <div className="relative flex items-center gap-0.5 sm:gap-1 shrink-0">
-          {/* Firebase Sync Status Indicator */}
-          <div
-            className={`p-1.5 rounded-lg shrink-0 ${syncStatus === 'error' ? 'cursor-pointer hover:bg-red-50' : ''}`}
-            title={
-              syncStatus === 'synced' ? 'All changes saved to cloud - your data is backed up' :
-              syncStatus === 'syncing' ? 'Saving your changes to the cloud...' :
-              syncStatus === 'error' ? 'Could not save to cloud - click here to try again' :
-              'Cloud sync is not active - your data is saved locally on this device'
+          {/* --- Trust status chip (Phase 2) --- */}
+          {(() => {
+            // nowTick keeps relative times fresh; referenced so re-renders recompute.
+            void nowTick;
+            const lastSyncAt = getLastCloudSyncAt();
+            const unsaved = isFirebaseConfigured() && hasDirtyDocs(activeProjectId);
+            let chip;
+            if (!isFirebaseConfigured()) {
+              chip = { tone: 'slate', icon: 'off', text: 'Local only', title: 'Cloud sync is not configured - your data is saved on this device.' };
+            } else if (!isOnline) {
+              chip = { tone: 'amber', icon: 'off', text: 'Offline', title: 'No internet - changes are saved on this device and will sync when back online.' };
+            } else if (syncStatus === 'syncing') {
+              chip = { tone: 'blue', icon: 'spin', text: 'Syncing…', title: 'Saving your changes to the cloud…' };
+            } else if (syncStatus === 'error') {
+              chip = { tone: 'red', icon: 'off', text: 'Sync failed', title: 'Could not save to the cloud. Open for options.' };
+            } else if (syncStatus === 'local-only') {
+              chip = { tone: 'amber', icon: 'warn', text: 'Cloud unavailable', title: 'Cloud load failed - saving locally. Open to retry.' };
+            } else if (syncStatus === 'version-mismatch') {
+              chip = { tone: 'orange', icon: 'warn', text: 'Update app', title: 'Cloud data uses a newer app version. Please update to sync.' };
+            } else if (unsaved) {
+              chip = { tone: 'blue', icon: 'dot', text: 'Unsaved changes', title: 'You have local changes that are about to be uploaded.' };
+            } else {
+              chip = { tone: 'green', icon: 'cloud', text: lastSyncAt ? `Saved · ${formatAgo(lastSyncAt)}` : 'Saved', title: 'All changes are saved to the cloud.' };
             }
-            onClick={() => {
-              if (syncStatus === 'error' && isFirebaseConfigured()) {
-                setSyncStatus('syncing');
-                // Sync current project state to Firestore
-                const projMeta = loadProjectMeta(activeProjectId);
-                if (projMeta) {
-                  saveProjectToFirestore(activeProjectId, projMeta).catch(() => {});
-                }
-                for (const ws of workspaces) {
-                  saveWorkspaceToFirestore(activeProjectId, ws.id, { id: ws.id, name: ws.name || 'Workspace', nodes: ws.nodes || [], edges: ws.edges || [], groups: ws.groups || [], pins: ws.pins || [], images: ws.images || [], lastModified: Date.now() }).catch(() => {});
-                }
-                saveTasksToFirestore(activeProjectId, { tasks, taskGroups }).catch(() => {});
-                saveUserMeta({ activeProjectId, defaultProjectId })
-                  .then((success) => setSyncStatus(success ? 'synced' : 'error'))
-                  .catch(() => setSyncStatus('error'));
-              }
-            }}
-          >
-            {syncStatus === 'synced' && <Cloud className="w-4 h-4 text-green-500" />}
-            {syncStatus === 'syncing' && <Loader className="w-4 h-4 text-blue-500 animate-spin" />}
-            {syncStatus === 'error' && <CloudOff className="w-4 h-4 text-red-400" />}
-            {syncStatus === 'offline' && <CloudOff className="w-4 h-4 text-slate-300" />}
-          </div>
+            const toneClasses = {
+              green: 'text-green-600 bg-green-50 hover:bg-green-100 border-green-200',
+              blue: 'text-blue-600 bg-blue-50 hover:bg-blue-100 border-blue-200',
+              amber: 'text-amber-600 bg-amber-50 hover:bg-amber-100 border-amber-200',
+              orange: 'text-orange-600 bg-orange-50 hover:bg-orange-100 border-orange-200',
+              red: 'text-red-600 bg-red-50 hover:bg-red-100 border-red-200',
+              slate: 'text-slate-500 bg-slate-50 hover:bg-slate-100 border-slate-200'
+            }[chip.tone];
+            const activeWsLocal = loadWorkspaceFromLocal(activeProjectId, activeTab);
+            const activeEditor = (activeWsLocal && activeWsLocal.lastEditedByDevice) || null;
+            return (
+              <div className="relative shrink-0">
+                <button
+                  onClick={() => setShowSyncPopover(v => !v)}
+                  title={chip.title}
+                  className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border text-xs font-semibold transition-colors ${toneClasses}`}
+                >
+                  {chip.icon === 'cloud' && <Cloud className="w-3.5 h-3.5" />}
+                  {chip.icon === 'spin' && <Loader className="w-3.5 h-3.5 animate-spin" />}
+                  {chip.icon === 'off' && <CloudOff className="w-3.5 h-3.5" />}
+                  {chip.icon === 'warn' && <AlertTriangle className="w-3.5 h-3.5" />}
+                  {chip.icon === 'dot' && <span className="w-2 h-2 rounded-full bg-blue-500 inline-block" />}
+                  <span className="hidden sm:inline whitespace-nowrap">{chip.text}</span>
+                </button>
+                {showSyncPopover && (
+                  <>
+                    <div className="fixed inset-0 z-[199]" onClick={() => { setShowSyncPopover(false); setRenamingDevice(false); }} />
+                    <div className="absolute top-full right-0 mt-2 w-72 bg-white rounded-xl shadow-xl border border-slate-200 p-4 z-[200] max-w-[calc(100vw-1rem)]">
+                      <h3 className="text-sm font-bold text-slate-800 mb-3">Data & sync</h3>
+                      <div className="space-y-2.5 text-xs">
+                        {/* Cloud status */}
+                        <div className="flex items-start gap-2">
+                          <Cloud className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                          <div className="flex-1">
+                            <div className="font-semibold text-slate-700">Cloud</div>
+                            <div className="text-slate-500">
+                              {!isFirebaseConfigured() ? 'Not configured (device-only)' :
+                               !isOnline ? 'Offline - will sync when back online' :
+                               lastSyncAt ? `Last synced ${formatAgo(lastSyncAt)}` : 'Not synced yet'}
+                            </div>
+                          </div>
+                        </div>
+                        {/* This device's unsaved state */}
+                        <div className="flex items-start gap-2">
+                          {unsaved ? <span className="w-2 h-2 rounded-full bg-blue-500 inline-block mt-1.5 shrink-0" /> : <Check className="w-4 h-4 text-green-500 shrink-0 mt-0.5" />}
+                          <div className="flex-1">
+                            <div className="font-semibold text-slate-700">This device</div>
+                            <div className="text-slate-500">{unsaved ? 'Has changes not yet uploaded' : 'All changes saved to the cloud'}</div>
+                          </div>
+                        </div>
+                        {/* Active canvas provenance */}
+                        <div className="flex items-start gap-2">
+                          <Network className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                          <div className="flex-1">
+                            <div className="font-semibold text-slate-700">This canvas</div>
+                            <div className="text-slate-500">{activeEditor ? `Last edited on "${activeEditor}"` : 'Last editor unknown'}</div>
+                          </div>
+                        </div>
+                        {/* Device name + rename */}
+                        <div className="flex items-start gap-2">
+                          <MonitorSpeaker className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                          <div className="flex-1">
+                            <div className="font-semibold text-slate-700">Device name</div>
+                            {renamingDevice ? (
+                              <div className="flex gap-1.5 mt-1">
+                                <input
+                                  id="cm-device-rename"
+                                  type="text"
+                                  defaultValue={deviceNameLabel}
+                                  autoFocus
+                                  className="flex-1 px-2 py-1 border border-slate-200 rounded text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                                  onKeyDown={(e) => { if (e.key === 'Enter' && e.target.value.trim()) { setDeviceName(e.target.value.trim()); setDeviceNameLabel(e.target.value.trim()); setRenamingDevice(false); } }}
+                                />
+                                <button onClick={() => { const el = document.getElementById('cm-device-rename'); const v = el && el.value.trim(); if (v) { setDeviceName(v); setDeviceNameLabel(v); } setRenamingDevice(false); }} className="px-2 py-1 text-xs font-semibold bg-indigo-600 text-white rounded hover:bg-indigo-700">Save</button>
+                              </div>
+                            ) : (
+                              <div className="text-slate-500">"{deviceNameLabel}" <button onClick={() => setRenamingDevice(true)} className="text-indigo-600 hover:underline ml-1">change</button></div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      {isFirebaseConfigured() && (
+                        <button
+                          onClick={async () => {
+                            setSyncStatus('syncing');
+                            try {
+                              firestoreLoadSucceededRef.current = true;
+                              const ok = await manualServerSync(activeProjectId);
+                              setSyncStatus(ok ? 'synced' : 'error');
+                            } catch { setSyncStatus('error'); }
+                          }}
+                          className="mt-3 w-full flex items-center justify-center gap-1.5 py-2 text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg transition-colors"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" /> Sync now
+                        </button>
+                      )}
+                      {isFirebaseConfigured() && (
+                        <button
+                          onClick={openHistory}
+                          className="mt-2 w-full flex items-center justify-center gap-1.5 py-2 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg transition-colors"
+                        >
+                          <Timer className="w-3.5 h-3.5" /> Version history
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })()}
 
           <div className="w-px h-5 sm:h-6 bg-slate-200 mx-0.5 sm:mx-1"></div>
 
@@ -6010,6 +6915,21 @@ export default function WorkflowApp() {
                     <ClipboardPaste className="w-4 h-4 mr-1.5" /> Partial
                   </button>
                 </div>
+                <button
+                  onClick={handleManualServerSync}
+                  disabled={syncStatus === 'syncing' || !isFirebaseConfigured()}
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition-all w-full border ${
+                    syncStatus === 'syncing'
+                      ? 'bg-blue-50 border-blue-300 text-blue-700 cursor-wait'
+                      : !isFirebaseConfigured()
+                        ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                        : 'hover:bg-green-50 border-slate-200 text-slate-600 hover:text-green-700 hover:border-green-300'
+                  }`}
+                  title={!isFirebaseConfigured() ? 'Cloud sync not configured' : 'Manually sync all data to server'}
+                >
+                  {syncStatus === 'syncing' ? <Loader className="w-4 h-4 animate-spin" /> : <Cloud className="w-4 h-4" />}
+                  {syncStatus === 'syncing' ? 'Syncing...' : 'Sync to Server'}
+                </button>
                 <div className="flex items-center bg-slate-100 rounded-xl p-1 gap-0.5">
                   <button
                     onClick={() => setViewMode('canvas')}
@@ -6070,7 +6990,7 @@ export default function WorkflowApp() {
                 {workspaces.map(ws => (
                   <div 
                     key={ws.id} 
-                    onClick={() => setActiveTab(ws.id)}
+                    onClick={() => handleCanvasSwitch(ws.id)}
                     className={`group flex items-center justify-between p-2 rounded-lg cursor-pointer transition-colors ${
                       activeTab === ws.id ? 'bg-indigo-50/80 text-indigo-900 font-semibold' : 'hover:bg-slate-50 text-slate-600'
                     }`}
@@ -6659,7 +7579,7 @@ export default function WorkflowApp() {
                   {/* Link Portal */}
                   {node.linkToTab && (
                     <button 
-                      onClick={() => { const target = workspaces.find(w => w.id === node.linkToTab); if (target) setActiveTab(target.id); }}
+                      onClick={() => { const target = workspaces.find(w => w.id === node.linkToTab); if (target) handleCanvasSwitch(target.id); }}
                       onPointerDown={(e) => { if (editMode) e.stopPropagation(); }}
                       className="flex items-center justify-between px-2 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold rounded-md border border-indigo-200/80 transition-all w-full mt-2"
                     >
@@ -7472,6 +8392,133 @@ export default function WorkflowApp() {
             <p className="text-slate-500 mb-6 text-xs leading-relaxed">{errorMessage}</p>
             <div className="flex justify-end">
               <button className="px-4 py-2 text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 rounded-lg transition-colors" onClick={() => setErrorMessage('')}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- First-run device name picker --- */}
+      {showDevicePicker && (
+        <div className="fixed inset-0 z-[400] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm">
+          <div className="bg-white p-6 rounded-2xl shadow-2xl max-w-sm w-full mx-4 border border-slate-100">
+            <h3 className="text-lg font-bold text-slate-800 mb-1">Which device is this?</h3>
+            <p className="text-slate-500 mb-4 text-xs leading-relaxed">We label your saved versions with the device name (e.g. "edited on Laptop"). This is stored on this device only.</p>
+            <div className="grid grid-cols-2 gap-2 mb-3">
+              {['Laptop', 'Desktop', 'Mobile', 'Tablet'].map(nm => (
+                <button key={nm} onClick={() => { setDeviceName(nm); setShowDevicePicker(false); }} className="px-3 py-2.5 text-sm font-semibold bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-700 rounded-lg transition-colors">{nm}</button>
+              ))}
+            </div>
+            <div className="flex gap-2">
+              <input id="cm-device-custom" type="text" placeholder="Or type a custom name" className="flex-1 px-3 py-2 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" onKeyDown={(e) => { if (e.key === 'Enter' && e.target.value.trim()) { setDeviceName(e.target.value.trim()); setShowDevicePicker(false); } }} />
+              <button onClick={() => { const el = document.getElementById('cm-device-custom'); const v = el && el.value.trim(); if (v) { setDeviceName(v); setShowDevicePicker(false); } }} className="px-3 py-2 text-sm font-semibold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg transition-colors">Add</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- Per-document conflict banner (both copies always survive) --- */}
+      {pendingConflicts.length > 0 && (() => {
+        const c = pendingConflicts[0];
+        const what = c.kind === 'workspace' ? 'this canvas' : c.kind === 'tasks' ? 'your tasks' : 'project settings';
+        const who = (c.serverData && c.serverData.lastEditedByDevice) || 'another device';
+        return (
+          <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[400] w-[92%] max-w-md">
+            <div className="bg-white rounded-2xl shadow-2xl border border-amber-200 p-4 animate-in fade-in slide-in-from-top-2 duration-200">
+              <div className="flex items-start gap-3">
+                <div className="text-amber-500 text-xl leading-none mt-0.5">⚠</div>
+                <div className="flex-1">
+                  <h3 className="text-sm font-bold text-slate-800">A newer version of {what} exists</h3>
+                  <p className="text-xs text-slate-500 mt-1 leading-relaxed">You have local edits, but the cloud has a newer version (edited on {who}). Your version is saved as a backup either way.</p>
+                  <div className="flex gap-2 mt-3">
+                    <button onClick={() => resolveConflict(c, 'cloud')} className="flex-1 px-3 py-2 text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg transition-colors">Keep cloud · back up mine</button>
+                    <button onClick={() => resolveConflict(c, 'mine')} className="flex-1 px-3 py-2 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg transition-colors">Use mine · back up cloud</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* --- Return-from-idle freshness toast --- */}
+      {freshnessToast && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[390] animate-in fade-in slide-in-from-bottom-2 duration-200">
+          <div className="bg-slate-800 text-white text-xs rounded-full px-4 py-2 shadow-lg flex items-center gap-2">
+            <span>{freshnessToast.reason === 'restored' ? '↺ Restored an earlier version' : `↻ Loaded the latest from the cloud (edited on ${freshnessToast.device})`}</span>
+            <button onClick={() => setFreshnessToast(null)} className="text-slate-300 hover:text-white font-bold">×</button>
+          </div>
+        </div>
+      )}
+
+      {/* --- Version history panel (Phase 3) --- */}
+      {showHistory && (
+        <div className="fixed inset-0 z-[410] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4" onClick={() => { if (!historyBusy) { setShowHistory(false); setConfirmRestoreId(null); } }}>
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[85vh] flex flex-col border border-slate-100" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between p-4 border-b border-slate-100">
+              <div>
+                <h3 className="text-base font-bold text-slate-800">Version history</h3>
+                <p className="text-xs text-slate-400 mt-0.5">Restore an earlier version of this project. Restoring first saves your current version, so it's undoable.</p>
+              </div>
+              <button onClick={() => { if (!historyBusy) { setShowHistory(false); setConfirmRestoreId(null); } }} className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-500"><X className="w-4 h-4" /></button>
+            </div>
+            <div className="p-4 overflow-y-auto flex-1 space-y-2">
+              {historyLoading && <p className="text-sm text-slate-400 text-center py-6">Loading versions…</p>}
+              {!historyLoading && historyItems.length === 0 && historyBackups.length === 0 && (
+                <p className="text-sm text-slate-400 text-center py-6">No saved versions yet. Versions are captured automatically as you work (about every 10 minutes) and whenever a conflict is resolved.</p>
+              )}
+              {!historyLoading && historyItems.map((it) => {
+                const badge = {
+                  'auto': { t: 'Auto', c: 'bg-slate-100 text-slate-500' },
+                  'manual': { t: 'Manual', c: 'bg-indigo-100 text-indigo-600' },
+                  'conflict-backup': { t: 'Conflict backup', c: 'bg-amber-100 text-amber-700' },
+                  'pre-restore': { t: 'Before restore', c: 'bg-blue-100 text-blue-600' }
+                }[it.reason] || { t: it.reason, c: 'bg-slate-100 text-slate-500' };
+                return (
+                  <div key={it.id} className="flex items-center gap-3 p-3 rounded-xl border border-slate-100 hover:bg-slate-50">
+                    <div className="flex-1 min-w-0">
+                      <div className="text-sm font-semibold text-slate-700">{it.createdAtUtc ? new Date(it.createdAtUtc).toLocaleString() : it.stamp}</div>
+                      <div className="flex items-center gap-2 mt-1">
+                        <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${badge.c}`}>{badge.t}</span>
+                        <span className="text-xs text-slate-400 truncate">from "{it.device}"</span>
+                      </div>
+                    </div>
+                    {confirmRestoreId === it.id ? (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button disabled={historyBusy} onClick={() => restoreSnapshot(it.id)} className="px-2.5 py-1.5 text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg">{historyBusy ? 'Restoring…' : 'Confirm'}</button>
+                        <button disabled={historyBusy} onClick={() => setConfirmRestoreId(null)} className="px-2.5 py-1.5 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-lg">Cancel</button>
+                      </div>
+                    ) : (
+                      <button disabled={historyBusy} onClick={() => setConfirmRestoreId(it.id)} className="px-3 py-1.5 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg shrink-0">Restore</button>
+                    )}
+                  </div>
+                );
+              })}
+              {!historyLoading && historyBackups.length > 0 && (
+                <div className="pt-2">
+                  <p className="text-[11px] font-bold text-slate-400 uppercase tracking-wide px-1 mb-1">Conflict backups (this device)</p>
+                  {historyBackups.map((b, i) => (
+                    <div key={i} className="flex items-center gap-3 p-3 rounded-xl border border-amber-100 bg-amber-50/40">
+                      <div className="flex-1 min-w-0">
+                        <div className="text-sm font-semibold text-slate-700">{b.savedAt ? new Date(b.savedAt).toLocaleString() : b.stamp}</div>
+                        <div className="text-xs text-slate-400 mt-0.5">{b.kind === 'workspace' ? 'A canvas' : b.kind === 'tasks' ? 'Tasks' : 'Project settings'} · kept safe from "{b.device}"</div>
+                      </div>
+                      <span className="text-[10px] text-amber-600 font-semibold shrink-0">saved</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="p-4 border-t border-slate-100 flex items-center justify-between gap-2">
+              <span className="text-xs text-slate-400">Newest 30 versions are kept.</span>
+              {isFirebaseConfigured() && (
+                <button
+                  disabled={historyBusy}
+                  onClick={async () => { setHistoryBusy(true); try { await createSnapshot(activeProjectId, 'manual'); const items = await listSnapshots(activeProjectId); setHistoryItems(items); } finally { setHistoryBusy(false); } }}
+                  className="px-3 py-1.5 text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg"
+                >
+                  Save a version now
+                </button>
+              )}
             </div>
           </div>
         </div>

@@ -1,0 +1,26 @@
+{
+  "id": "FEAT-004",
+  "type": "fix",
+  "description": "P3 Low Priority Fixes: (9) Schema version guard, (10) Blob image conversion, (11) Workspace reconciliation, (12) Code quality improvements",
+  "status": "completed",
+  "steps": [
+    "BUG 9 - Schema version guard: No protection against older schema overwriting newer data in Firestore. FIX: Add a SCHEMA_VERSION constant export from persistenceService.js (already exists as 2). In saveProjectToFirestore, include schemaVersion in the payload. In init() conflict resolution, if Firestore data has a higher schemaVersion than the local client, refuse to write (show warning toast, set syncStatus to 'version-mismatch'). If local schemaVersion > Firestore schemaVersion, allow write (we are the newer client). Add the comparison in App.jsx init() where conflict resolution happens.",
+    "BUG 10 - Blob image conversion: Images pasted/uploaded with only blob: URL and no permanent src field are lost after page reload (blob URLs are session-scoped). FIX: The sanitizeWorkspaceImages function in persistenceService.js already strips blob URLs but cannot create base64 from them. The fix must happen at paste/upload time. In App.jsx, find the image paste/upload handler (search for 'blob:' creation or image handling). When a user pastes/uploads an image, convert the blob to a base64 data URL using FileReader.readAsDataURL() and store it in the image object's `src` field immediately. The existing `url` field can remain as the blob: URL for display during the current session, but `src` provides the permanent fallback. Search for image upload/paste handlers in App.jsx and add the base64 conversion.",
+    "BUG 11 - Workspace reconciliation: If workspaceIds array in project metadata gets overwritten (e.g., array clobber from another device), subcollection documents may become orphaned. FIX: In init(), after loading the active project's workspaces from Firestore, also enumerate the workspace subcollection (using getDocs on the workspaces subcollection). Compare the IDs found in the subcollection against workspaceIds in project metadata. Any IDs found in subcollection but NOT in workspaceIds should be added back to workspaceIds. Add a reconcileWorkspaceIds() helper in persistenceService.js. Call it during init() after loading workspaces.",
+    "BUG 12 - Code quality: (a) handleCanvasSwitch in App.jsx (line ~3546) saves ALL workspaces (wasteful). FIX: Only save the currently active workspace (the one being switched away from). Use activeTabRef.current to identify which workspace to save. (b) manualServerSync in persistenceService.js accepts React state parameters (workspaces, tasks, etc.) which may be stale due to closure capture in useCallback. FIX: In the manualServerSync function, read workspace and task data from localStorage (which is always up-to-date since autosave writes immediately) instead of relying on passed parameters. Update the function signature to only require activeProjectId (other params come from localStorage).",
+    "After all P3 fixes, ensure npm run build passes with no errors."
+  ],
+  "acceptance_criteria": [
+    "Schema version is included in Firestore writes and compared during conflict resolution",
+    "Images pasted/uploaded have a permanent base64 src field stored alongside the blob URL",
+    "Orphaned workspace subcollection documents are reconciled with workspaceIds on init",
+    "handleCanvasSwitch only saves the active workspace, not all workspaces",
+    "manualServerSync reads fresh data from localStorage instead of stale closure state",
+    "npm run build passes with zero errors"
+  ],
+  "verification": [
+    "npm run build"
+  ],
+  "blocked_reason": null,
+  "findings": "All P3 bugs implemented. BUG 9: SCHEMA_VERSION exported and used as guard in init() conflict resolution - if Firestore schema > local, firestoreLoadSucceededRef stays false (blocking autosave). BUG 10: Already handled - handleCanvasImageDrop creates base64 src immediately at paste time, so no additional fix needed. BUG 11: reconcileWorkspaceIds() reads subcollection IDs and adds missing ones back to workspaceIds via arrayUnion. BUG 12a: handleCanvasSwitch only saves activeTabRef.current workspace. BUG 12b: manualServerSync signature reduced to (activeProjectId) - reads workspaces/tasks from localStorage for fresh data."
+}

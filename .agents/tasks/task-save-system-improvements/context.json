@@ -1,0 +1,20 @@
+{
+  "project_type": "React + Vite single-page app with Firebase (Firestore) backend",
+  "language": "JavaScript (JSX)",
+  "build_system": "Vite with npm scripts; no test framework configured",
+  "test_framework": "None - no tests exist in the project",
+  "build_command": "npm run build",
+  "test_command": "npm run build (build is the only verification available)",
+  "verification_instructions": "Run `npm run build` to confirm no syntax/import errors. Manual testing in browser for UI features.",
+  "snapshot_or_generated_files": null,
+  "setup_instructions": "cd /projects/sandbox/Upsworth-mind && npm install && npm run build",
+  "environment_constraints": "Network available for npm install. No test framework. No Docker. Verification limited to successful builds.",
+  "contribution_requirements": "No CONTRIBUTING.md. Follow existing code patterns in App.jsx and persistenceService.js.",
+  "key_patterns": "- State management: useState + useRef in a single large App.jsx component\n- Persistence: persistenceService.js exports pure functions for localStorage and Firestore\n- Debouncing: createDebouncedSaver(delayMs) returns a function with .cancel() method\n- Current autosave: Three independent debounced useEffects - workspace (300ms), tasks (500ms), metadata (200ms)\n- Firestore writes use guardedFirestoreSave() for per-path write-race protection\n- Canvas switching: setActiveTab(ws.id) called directly in onClick handlers at lines 5806, 6073, 6662\n- Project switching: switchProject() and cycleToProject() already persist old project before switching\n- Sync status: useState syncStatus with values 'synced', 'syncing', 'error', 'offline'\n- Export: exportData() generates JSON with date-only filename; no ZIP format currently\n- UI: Tailwind CSS utility classes, lucide-react icons, sidebar has Import/Export buttons",
+  "relevant_files": [
+    "src/persistenceService.js",
+    "src/App.jsx",
+    "src/firebase.js"
+  ],
+  "directory_structure": "src/ - all source files in a flat structure\n  App.jsx (7748 lines) - main component with all state and logic\n  persistenceService.js (814 lines) - localStorage + Firestore persistence API\n  firebase.js - Firebase initialization\n  Other components: CardEditorPanel, FullTaskManager, MiniMap, PinPanel, ReminderPanel, MarkdownRenderer\npublic/ - static assets\npackage.json - deps: react 18, firebase 12, lucide-react, react-markdown, tailwindcss"
+}
