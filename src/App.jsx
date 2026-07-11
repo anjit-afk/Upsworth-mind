@@ -8313,6 +8313,8 @@ export default function WorkflowApp() {
             }}
             onEnableAll={() => { setReminders(prev => prev.map(r => ({ ...r, enabled: true, nextReminderAt: Date.now() + r.frequency * 60000 }))); }}
             onDisableAll={() => { setReminders(prev => prev.map(r => ({ ...r, enabled: false, nextReminderAt: null }))); }}
+            panelWidthPct={panelWidthPct}
+            onSetPanelWidth={setPanelWidthPct}
             isPreviewMode={isPreviewMode}
           />
         )}
@@ -8328,6 +8330,8 @@ export default function WorkflowApp() {
             }}
             onSnapshot={() => takeSnapshot()}
             onClose={() => setShowCardEditorPanel(false)}
+            panelWidthPct={panelWidthPct}
+            onSetPanelWidth={setPanelWidthPct}
             isPreviewMode={isPreviewMode}
             isArrangeMode={isArrangeMode}
           />
