@@ -1,5 +1,6 @@
 import React, { useState, useRef } from 'react';
 import { X, Bell, Search, Pencil, Trash2, Plus, Download, Upload } from 'lucide-react';
+import { PanelResizeHandle, PanelWidthPresets } from './PanelResize';
 
 const REMINDER_ICONS = [
   { value: '\u{1F4A7}', label: 'Water' },
@@ -186,6 +187,8 @@ export default function ReminderPanel({
   onExportReminders,
   onEnableAll,
   onDisableAll,
+  panelWidthPct = 40,
+  onSetPanelWidth,
   isPreviewMode = false,
 }) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -277,17 +280,26 @@ export default function ReminderPanel({
   };
 
   return (
-    <div className="w-80 bg-white border-l border-slate-200 flex flex-col overflow-hidden shrink-0">
+    <div
+      className="relative bg-white border-l border-slate-200 flex flex-col overflow-hidden shrink-0"
+      style={{ width: `${panelWidthPct}%`, minWidth: 300 }}
+    >
+      {/* Resize handle (drag left edge) */}
+      {onSetPanelWidth && <PanelResizeHandle onChange={onSetPanelWidth} />}
+
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-200 bg-slate-50 shrink-0">
-        <div className="flex items-center gap-2">
-          <Bell className="w-4 h-4 text-indigo-600" />
+        <div className="flex items-center gap-2 min-w-0">
+          <Bell className="w-4 h-4 text-indigo-600 shrink-0" />
           <h3 className="text-sm font-bold text-slate-800">Reminders</h3>
           <span className="text-xs text-slate-400 font-medium">
             ({reminders.filter(r => r.enabled).length}/{reminders.length})
           </span>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 shrink-0">
+          {onSetPanelWidth && (
+            <PanelWidthPresets widthPct={panelWidthPct} onChange={onSetPanelWidth} className="mr-1" />
+          )}
           <button
             onClick={onEnableAll}
             className="px-1.5 py-0.5 text-[10px] font-semibold text-green-700 bg-green-50 hover:bg-green-100 rounded transition-colors"

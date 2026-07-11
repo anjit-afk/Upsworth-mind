@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Pencil, X, Palette, Check, Eye, EyeOff } from 'lucide-react';
 import MarkdownRenderer from './MarkdownRenderer';
+import { PanelResizeHandle, PanelWidthPresets } from './PanelResize';
 
 // Theme options matching the THEMES constant in App.jsx
 const THEME_OPTIONS = [
@@ -16,7 +17,7 @@ const THEME_OPTIONS = [
   { key: 'slate', name: 'Neutral Slate', color: '#e2e8f0' },
 ];
 
-export default function CardEditorPanel({ selectedNode, onUpdateNode, onSnapshot, onClose, isPreviewMode, isArrangeMode }) {
+export default function CardEditorPanel({ selectedNode, onUpdateNode, onSnapshot, onClose, isPreviewMode, isArrangeMode, panelWidthPct = 40, onSetPanelWidth }) {
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
   const [theme, setTheme] = useState('blue');
@@ -75,7 +76,13 @@ export default function CardEditorPanel({ selectedNode, onUpdateNode, onSnapshot
   };
 
   return (
-    <div className="w-[40vw] bg-white border-l border-slate-200 flex flex-col overflow-hidden shrink-0">
+    <div
+      className="relative bg-white border-l border-slate-200 flex flex-col overflow-hidden shrink-0"
+      style={{ width: `${panelWidthPct}%`, minWidth: 320 }}
+    >
+      {/* Resize handle (drag left edge) */}
+      {onSetPanelWidth && <PanelResizeHandle onChange={onSetPanelWidth} />}
+
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-200 bg-slate-50 shrink-0 relative">
         <div className="flex items-center gap-2">
@@ -83,6 +90,9 @@ export default function CardEditorPanel({ selectedNode, onUpdateNode, onSnapshot
           <h3 className="text-sm font-bold text-slate-800">Card Editor</h3>
         </div>
         <div className="flex items-center gap-1.5">
+          {onSetPanelWidth && (
+            <PanelWidthPresets widthPct={panelWidthPct} onChange={onSetPanelWidth} className="mr-1" />
+          )}
           {selectedNode && (
             <div ref={themePickerRef} className="relative">
               <button
