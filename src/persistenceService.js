@@ -7,7 +7,7 @@
 // - Debounced save helpers for App.jsx integration
 // =============================================================================
 
-import { collection, doc, setDoc, getDoc, getDocs, deleteDoc, updateDoc, increment, serverTimestamp, arrayUnion, arrayRemove } from 'firebase/firestore';
+import { collection, doc, setDoc, getDoc, getDocs, deleteDoc, updateDoc, increment, serverTimestamp, arrayUnion, arrayRemove, runTransaction } from 'firebase/firestore';
 import { db, isFirebaseConfigured } from './firebase';
 
 // =============================================================================
@@ -29,6 +29,18 @@ const KEY_TASKS_PREFIX = 'cm-tasks-';
 /** Schema version for the per-workspace format */
 export const SCHEMA_VERSION = 2;
 
+/** Device identity (friendly name + hidden id) key */
+const KEY_DEVICE = 'cm-device';
+
+/** Per-document sync-state map key: { [docPath]: { baseRev, dirty, syncedHash } } */
+const KEY_SYNC_STATE = 'cm-sync-state';
+
+/** Recently-deleted workspace tombstones key: { [`${projectId}/${wsId}`]: timestamp } */
+const KEY_TOMBSTONES = 'cm-tombstones';
+
+/** How long a delete tombstone blocks reconcile re-attachment (ms) */
+const TOMBSTONE_TTL_MS = 60 * 60 * 1000; // 1 hour
+
 /**
  * Tracks the lastModified timestamp of each workspace at the time it was last
  * successfully synced to Firestore. Used by manualServerSync to avoid spurious
@@ -36,6 +48,231 @@ export const SCHEMA_VERSION = 2;
  * Key: `${projectId}/${workspaceId}`, Value: lastModified timestamp (number)
  */
 const _lastSyncedTimestamps = new Map();
+
+// =============================================================================
+// DOC PATH HELPERS - canonical keys for per-document sync-state
+// =============================================================================
+
+/** Sync-state path for a project's metadata document. */
+export function metaPath(projectId) { return `${projectId}/__meta`; }
+/** Sync-state path for a project's tasks document. */
+export function tasksPath(projectId) { return `${projectId}/__tasks`; }
+/** Sync-state path for a specific workspace document. */
+export function wsPath(projectId, workspaceId) { return `${projectId}/${workspaceId}`; }
+
+// =============================================================================
+// DEVICE IDENTITY - a hidden stable id + a friendly, user-chosen name
+// =============================================================================
+
+/**
+ * Read the device identity stored on THIS device. Auto-generates a hidden id
+ * on first access. The friendly name stays null until the user picks one
+ * (Phase 2 UI); until then we fall back to a short id-based label.
+ * @returns {{ id: string, name: string|null }}
+ */
+export function getDeviceIdentity() {
+  try {
+    const raw = localStorage.getItem(KEY_DEVICE);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.id) return { id: parsed.id, name: parsed.name || null };
+    }
+  } catch { /* fall through to regenerate */ }
+  const identity = { id: generateId(), name: null };
+  try { localStorage.setItem(KEY_DEVICE, JSON.stringify(identity)); } catch { /* ignore */ }
+  return identity;
+}
+
+/** Set (or change) the friendly device name, preserving the hidden id. */
+export function setDeviceName(name) {
+  const current = getDeviceIdentity();
+  const next = { id: current.id, name: name || null };
+  try { localStorage.setItem(KEY_DEVICE, JSON.stringify(next)); } catch { /* ignore */ }
+  return next;
+}
+
+/** Whether this device still needs to be named (for the first-run picker). */
+export function deviceNeedsNaming() {
+  return !getDeviceIdentity().name;
+}
+
+/** A human label for this device, falling back to a short id when unnamed. */
+export function getDeviceLabel() {
+  const { id, name } = getDeviceIdentity();
+  return name || `Device-${id.slice(0, 4)}`;
+}
+
+// =============================================================================
+// CONTENT FINGERPRINT - detect whether content ACTUALLY changed
+// =============================================================================
+
+/**
+ * Compute a stable, order-insensitive-enough fingerprint of a document's
+ * meaningful content. Used to skip uploads (and revision bumps) when a save
+ * would not actually change anything on the server. This is what prevents old
+ * data from being re-stamped as "newest".
+ *
+ * NOTE: This intentionally ignores volatile bookkeeping fields (revision,
+ * lastModified, lastEditedByDevice) so identical content always hashes the same.
+ *
+ * @param {object} obj
+ * @returns {string} a short hex fingerprint
+ */
+export function computeContentHash(obj) {
+  const stripped = stripVolatileFields(obj);
+  const json = stableStringify(stripped);
+  // FNV-1a 32-bit hash - fast, dependency-free, good enough for change detection
+  let h = 0x811c9dc5;
+  for (let i = 0; i < json.length; i++) {
+    h ^= json.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16);
+}
+
+function stripVolatileFields(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  const { revision, lastModified, lastEditedByDevice, contentHash, ...rest } = obj;
+  return rest;
+}
+
+/** Deterministic JSON stringify (sorts object keys) so hashes are stable. */
+function stableStringify(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';
+  const keys = Object.keys(value).sort();
+  return '{' + keys.map(k => JSON.stringify(k) + ':' + stableStringify(value[k])).join(',') + '}';
+}
+
+// =============================================================================
+// PER-DOCUMENT SYNC STATE - baseRev / dirty / syncedHash
+// =============================================================================
+//
+// baseRev     : the server revision this device's local copy is built on.
+// dirty       : this device has un-uploaded edits for this document.
+// syncedHash  : content fingerprint of the last version successfully uploaded
+//               (or loaded) - used to skip no-op uploads.
+// =============================================================================
+
+function loadSyncStateMap() {
+  try {
+    const raw = localStorage.getItem(KEY_SYNC_STATE);
+    return raw ? JSON.parse(raw) : {};
+  } catch { return {}; }
+}
+
+function saveSyncStateMap(map) {
+  try { localStorage.setItem(KEY_SYNC_STATE, JSON.stringify(map)); } catch { /* ignore */ }
+}
+
+/** Read the sync-state for a document path. */
+export function getSyncState(path) {
+  const map = loadSyncStateMap();
+  return map[path] || { baseRev: null, dirty: false, syncedHash: null };
+}
+
+/**
+ * Seed baseRev + syncedHash from freshly loaded server (or local) data.
+ * Clears the dirty flag because the local copy now matches this baseline.
+ * This is what makes the upgrade migration silent (missing revision -> 0).
+ */
+export function seedSyncState(path, serverRev, content) {
+  const map = loadSyncStateMap();
+  map[path] = {
+    baseRev: typeof serverRev === 'number' ? serverRev : 0,
+    dirty: false,
+    syncedHash: content ? computeContentHash(content) : (map[path] ? map[path].syncedHash : null)
+  };
+  saveSyncStateMap(map);
+}
+
+/** Mark a document dirty (local edit made) and record its current fingerprint. */
+export function markDirty(path, content) {
+  const map = loadSyncStateMap();
+  const prev = map[path] || { baseRev: null, dirty: false, syncedHash: null };
+  map[path] = { ...prev, dirty: true, currentHash: content ? computeContentHash(content) : prev.currentHash };
+  saveSyncStateMap(map);
+}
+
+/** After a confirmed successful upload: advance baseRev, clear dirty, record synced hash. */
+export function confirmSynced(path, newServerRev, content) {
+  const map = loadSyncStateMap();
+  const prev = map[path] || {};
+  map[path] = {
+    baseRev: typeof newServerRev === 'number' ? newServerRev : (prev.baseRev || 0),
+    dirty: false,
+    syncedHash: content ? computeContentHash(content) : prev.syncedHash
+  };
+  saveSyncStateMap(map);
+}
+
+/** True if this device has un-uploaded edits for the given path. */
+export function isDirty(path) {
+  return !!getSyncState(path).dirty;
+}
+
+/**
+ * Rebase local edits onto a new server revision while KEEPING the dirty flag.
+ * Used by "use mine" conflict resolution: we accept the cloud's current revision
+ * as our base (so the next write is not treated as a conflict) but retain our
+ * local edits so they overwrite the cloud on the next upload.
+ */
+export function rebaseDirty(path, serverRev) {
+  const map = loadSyncStateMap();
+  const prev = map[path] || {};
+  map[path] = { ...prev, baseRev: typeof serverRev === 'number' ? serverRev : (prev.baseRev || 0), dirty: true };
+  saveSyncStateMap(map);
+}
+
+// =============================================================================
+// TOMBSTONES - block reconcile from resurrecting an in-flight/just deleted ws
+// =============================================================================
+
+function loadTombstones() {
+  try {
+    const raw = localStorage.getItem(KEY_TOMBSTONES);
+    return raw ? JSON.parse(raw) : {};
+  } catch { return {}; }
+}
+
+function saveTombstones(map) {
+  try { localStorage.setItem(KEY_TOMBSTONES, JSON.stringify(map)); } catch { /* ignore */ }
+}
+
+/** Record that a workspace was intentionally deleted (prevents resurrection). */
+export function addTombstone(projectId, workspaceId) {
+  const map = loadTombstones();
+  map[`${projectId}/${workspaceId}`] = Date.now();
+  saveTombstones(map);
+}
+
+/** Whether a workspace has a fresh (non-expired) delete tombstone. */
+export function hasTombstone(projectId, workspaceId) {
+  const map = loadTombstones();
+  const ts = map[`${projectId}/${workspaceId}`];
+  if (!ts) return false;
+  if (Date.now() - ts > TOMBSTONE_TTL_MS) {
+    delete map[`${projectId}/${workspaceId}`];
+    saveTombstones(map);
+    return false;
+  }
+  return true;
+}
+
+// =============================================================================
+// CONFLICT HANDLER REGISTRATION - App registers a callback for per-doc conflicts
+// =============================================================================
+
+let _conflictHandler = null;
+
+/**
+ * Register a callback invoked when a transactional write is refused because the
+ * cloud is ahead of this device's baseRev AND this device has local edits.
+ * Signature: (info) => void, where info = { path, kind, projectId, workspaceId,
+ * serverRev, serverData, localData }.
+ */
+export function registerConflictHandler(fn) { _conflictHandler = fn; }
+function emitConflict(info) { if (typeof _conflictHandler === 'function') { try { _conflictHandler(info); } catch { /* ignore */ } } }
 
 // =============================================================================
 // ID GENERATION
@@ -504,26 +741,67 @@ async function guardedFirestoreSave(path, saveFn) {
 }
 
 /**
+ * Transactional, version-aware write.
+ *
+ * Reads the document's current server revision inside a Firestore transaction
+ * and refuses to overwrite if the cloud has advanced beyond this device's
+ * baseRev WHILE this device has local edits (dirty). This is the hard guarantee
+ * that an idle/stale device can never clobber newer cloud data.
+ *
+ * @returns {Promise<{ status: 'ok'|'conflict', serverRev: number, serverData?: object }>}
+ */
+async function transactionalWrite({ docRef, path, payload, mergeMode }) {
+  const state = getSyncState(path);
+  const expectedBaseRev = state.baseRev;
+  const localDirty = state.dirty;
+  return await runTransaction(db, async (tx) => {
+    const snap = await tx.get(docRef);
+    const exists = snap.exists();
+    const currentRev = exists ? (snap.data().revision || 0) : 0;
+    // Conflict ONLY when: the doc exists, the cloud moved past our baseRev,
+    // AND we have un-uploaded local edits. A clean device never conflicts -
+    // it simply adopts the cloud copy elsewhere (read-before-write).
+    if (exists && localDirty && expectedBaseRev != null && currentRev > expectedBaseRev) {
+      return { status: 'conflict', serverRev: currentRev, serverData: snap.data() };
+    }
+    const newRev = currentRev + 1;
+    const finalPayload = {
+      ...payload,
+      revision: newRev,
+      lastModified: serverTimestamp(),
+      lastEditedByDevice: getDeviceLabel(),
+      contentHash: computeContentHash(payload)
+    };
+    if (mergeMode) tx.set(docRef, finalPayload, { merge: true });
+    else tx.set(docRef, finalPayload);
+    return { status: 'ok', serverRev: newRev };
+  });
+}
+
+/**
  * Save project metadata to Firestore.
- * Excludes the `password` field from the Firestore payload to avoid storing
- * credential hashes in a document accessible to any authenticated user.
+ * Excludes the `password` field (credentials stay local) AND the `workspaceIds`
+ * array (the workspace list is managed ONLY via arrayUnion/arrayRemove, so a
+ * stale device can never drop a workspace it doesn't know about).
  * @param {string} projectId
  * @param {object} metadata - project metadata
- * @returns {Promise<boolean>}
+ * @returns {Promise<boolean>} true on success or handled-conflict, false on error
  */
 export async function saveProjectToFirestore(projectId, metadata) {
   if (!isFirebaseConfigured() || !db) return false;
+  const path = metaPath(projectId);
   return guardedFirestoreSave(`projects/${projectId}`, async () => {
     try {
-      // Strip password from the Firestore payload - credentials stay local only
-      const { password, ...safeMetadata } = metadata;
+      // Strip password (local-only) AND workspaceIds (delta-managed only)
+      const { password, workspaceIds, ...safeMetadata } = metadata;
       const docRef = doc(db, 'projects', projectId);
-      await setDoc(docRef, {
-        ...safeMetadata,
-        schemaVersion: safeMetadata.schemaVersion || SCHEMA_VERSION,
-        revision: increment(1),
-        lastModified: serverTimestamp()
-      }, { merge: true });
+      const payload = { ...safeMetadata, schemaVersion: safeMetadata.schemaVersion || SCHEMA_VERSION };
+      const res = await transactionalWrite({ docRef, path, payload, mergeMode: true });
+      if (res.status === 'conflict') {
+        emitConflict({ path, kind: 'meta', projectId, serverRev: res.serverRev, serverData: res.serverData, localData: payload });
+        return true; // handled via conflict flow, not an error
+      }
+      confirmSynced(path, res.serverRev, payload);
       return true;
     } catch (error) {
       console.warn('[PersistenceService] Error saving project to Firestore:', error.message);
@@ -531,6 +809,34 @@ export async function saveProjectToFirestore(projectId, metadata) {
       return false;
     }
   });
+}
+
+/**
+ * Ensure the given workspace IDs are present in the project's workspaceIds
+ * array using an atomic arrayUnion (safe against concurrent devices). Used by
+ * project-creation paths since saveProjectToFirestore no longer writes the list.
+ * @param {string} projectId
+ * @param {string[]} ids
+ * @returns {Promise<boolean>}
+ */
+export async function ensureWorkspaceIds(projectId, ids) {
+  if (!isFirebaseConfigured() || !db || !ids || ids.length === 0) return false;
+  try {
+    await updateDoc(doc(db, 'projects', projectId), {
+      workspaceIds: arrayUnion(...ids),
+      lastModified: serverTimestamp()
+    });
+    return true;
+  } catch {
+    // Doc may not exist yet - create/merge it with the initial list
+    try {
+      await setDoc(doc(db, 'projects', projectId), { workspaceIds: ids, lastModified: serverTimestamp() }, { merge: true });
+      return true;
+    } catch (error) {
+      console.warn('[PersistenceService] Error ensuring workspaceIds:', error.message);
+      return false;
+    }
+  }
 }
 
 /**
@@ -603,15 +909,27 @@ export async function loadProjectFromFirestore(projectId) {
  */
 export async function saveWorkspaceToFirestore(projectId, workspaceId, data) {
   if (!isFirebaseConfigured() || !db) return false;
+  const path = wsPath(projectId, workspaceId);
   return guardedFirestoreSave(`projects/${projectId}/workspaces/${workspaceId}`, async () => {
     try {
       const docRef = doc(db, 'projects', projectId, 'workspaces', workspaceId);
-      await setDoc(docRef, {
-        ...data,
-        revision: increment(1),
-        lastModified: serverTimestamp()
-      }, { merge: true });
-      // Track the lastModified we just wrote so manualServerSync can skip unchanged data
+      // Full, explicit content payload -> written as a complete document so
+      // deletions (e.g. removing the last node) propagate to the cloud.
+      const payload = {
+        id: data.id || workspaceId,
+        name: data.name || 'Workspace',
+        nodes: data.nodes || [],
+        edges: data.edges || [],
+        groups: data.groups || [],
+        pins: data.pins || [],
+        images: sanitizeWorkspaceImages(data.images)
+      };
+      const res = await transactionalWrite({ docRef, path, payload, mergeMode: false });
+      if (res.status === 'conflict') {
+        emitConflict({ path, kind: 'workspace', projectId, workspaceId, serverRev: res.serverRev, serverData: res.serverData, localData: payload });
+        return true; // handled via conflict flow
+      }
+      confirmSynced(path, res.serverRev, payload);
       _lastSyncedTimestamps.set(`${projectId}/${workspaceId}`, data.lastModified || Date.now());
       return true;
     } catch (error) {
@@ -636,6 +954,38 @@ export async function deleteWorkspaceFromFirestore(projectId, workspaceId) {
     return true;
   } catch (error) {
     console.warn('[PersistenceService] Error deleting workspace from Firestore:', error.message);
+    return false;
+  }
+}
+
+/**
+ * Safely delete a workspace so a crash/interruption can never resurrect it.
+ *
+ * Ordering is critical: (1) record a local tombstone, (2) delete the workspace
+ * DOCUMENT first, (3) only then remove the ID from the list. If interrupted
+ * between (2) and (3), the worst case is a harmless dangling ID (no document),
+ * which reconcile ignores. The reverse order could leave a live-but-unlisted
+ * document that reconcile would wrongly re-attach.
+ *
+ * @param {string} projectId
+ * @param {string} workspaceId
+ * @returns {Promise<boolean>}
+ */
+export async function deleteWorkspaceSafely(projectId, workspaceId) {
+  addTombstone(projectId, workspaceId);
+  // Also drop any local sync-state for this doc
+  try {
+    const map = loadSyncStateMap();
+    delete map[wsPath(projectId, workspaceId)];
+    saveSyncStateMap(map);
+  } catch { /* ignore */ }
+  if (!isFirebaseConfigured() || !db) return true;
+  try {
+    await deleteWorkspaceFromFirestore(projectId, workspaceId); // (2) document first
+    await removeWorkspaceIdFromFirestore(projectId, workspaceId); // (3) then the list entry
+    return true;
+  } catch (error) {
+    console.warn('[PersistenceService] deleteWorkspaceSafely failed:', error.message);
     return false;
   }
 }
@@ -755,8 +1105,10 @@ export async function reconcileWorkspaceIds(projectId) {
       subcollectionIds.push(docSnap.id);
     });
 
-    // 3. Find orphaned IDs (in subcollection but not in workspaceIds)
-    const orphanedIds = subcollectionIds.filter(id => !knownIds.has(id));
+    // 3. Find orphaned IDs (a live subcollection doc that isn't in workspaceIds),
+    //    but NEVER re-attach a workspace that was intentionally deleted recently
+    //    (guarded by a local tombstone) - that would resurrect a deletion.
+    const orphanedIds = subcollectionIds.filter(id => !knownIds.has(id) && !hasTombstone(projectId, id));
 
     // 4. Re-add each orphaned ID atomically
     for (const orphanId of orphanedIds) {
@@ -780,10 +1132,17 @@ export async function reconcileWorkspaceIds(projectId) {
  */
 export async function saveTasksToFirestore(projectId, data) {
   if (!isFirebaseConfigured() || !db) return false;
+  const path = tasksPath(projectId);
   return guardedFirestoreSave(`projects/${projectId}/tasks/taskData`, async () => {
     try {
       const docRef = doc(db, 'projects', projectId, 'tasks', 'taskData');
-      await setDoc(docRef, data, { merge: true });
+      const payload = { tasks: data.tasks || [], taskGroups: data.taskGroups || [] };
+      const res = await transactionalWrite({ docRef, path, payload, mergeMode: false });
+      if (res.status === 'conflict') {
+        emitConflict({ path, kind: 'tasks', projectId, serverRev: res.serverRev, serverData: res.serverData, localData: payload });
+        return true; // handled via conflict flow
+      }
+      confirmSynced(path, res.serverRev, payload);
       return true;
     } catch (error) {
       console.warn('[PersistenceService] Error saving tasks to Firestore:', error.message);
@@ -1058,38 +1417,40 @@ export function createDebouncedSaver(delayMs) {
  *   - cancel(): Cancel any pending debounce timer without executing
  *   - flush(): Immediately execute the pending save callback (if any) and return its Promise
  */
-export function createDebouncedServerSaver(delayMs) {
+export function createDebouncedServerSaver(delayMs, maxWaitMs = 0) {
   let timerId = null;
+  let maxTimerId = null;
   let pendingCallback = null;
+
+  function run() {
+    if (timerId !== null) { clearTimeout(timerId); timerId = null; }
+    if (maxTimerId !== null) { clearTimeout(maxTimerId); maxTimerId = null; }
+    const cb = pendingCallback;
+    pendingCallback = null;
+    if (typeof cb === 'function') return cb();
+  }
 
   function schedule(saveCallback) {
     pendingCallback = saveCallback;
-    if (timerId !== null) {
-      clearTimeout(timerId);
+    if (timerId !== null) clearTimeout(timerId);
+    timerId = setTimeout(run, delayMs);
+    // Maximum-wait ceiling: even during nonstop editing, force an upload after
+    // maxWaitMs so the cloud is never more than ~maxWaitMs behind. The ceiling
+    // is armed on the first change of a burst and not reset by later changes.
+    if (maxWaitMs > 0 && maxTimerId === null) {
+      maxTimerId = setTimeout(run, maxWaitMs);
     }
-    timerId = setTimeout(() => {
-      timerId = null;
-      const cb = pendingCallback;
-      pendingCallback = null;
-      if (typeof cb === 'function') {
-        cb();
-      }
-    }, delayMs);
   }
 
   function cancel() {
-    if (timerId !== null) {
-      clearTimeout(timerId);
-      timerId = null;
-    }
+    if (timerId !== null) { clearTimeout(timerId); timerId = null; }
+    if (maxTimerId !== null) { clearTimeout(maxTimerId); maxTimerId = null; }
     pendingCallback = null;
   }
 
   function flush() {
-    if (timerId !== null) {
-      clearTimeout(timerId);
-      timerId = null;
-    }
+    if (timerId !== null) { clearTimeout(timerId); timerId = null; }
+    if (maxTimerId !== null) { clearTimeout(maxTimerId); maxTimerId = null; }
     const cb = pendingCallback;
     pendingCallback = null;
     if (typeof cb === 'function') {
@@ -1205,9 +1566,12 @@ export async function manualServerSync(activeProjectId) {
       lastModified: Date.now()
     };
 
-    // Save project metadata
+    // Save project metadata (note: saveProjectToFirestore intentionally strips
+    // workspaceIds; we re-assert them additively below so this manual sync can
+    // never remove a workspace another device added).
     const metaResult = await saveProjectToFirestore(activeProjectId, updatedMeta);
     if (!metaResult) return false;
+    await ensureWorkspaceIds(activeProjectId, workspaces.map(ws => ws.id));
 
     // Save all workspaces (skip unchanged ones to avoid spurious revision bumps)
     for (const ws of workspaces) {
@@ -1247,4 +1611,38 @@ export async function manualServerSync(activeProjectId) {
     console.warn('[PersistenceService] manualServerSync failed:', error.message);
     return false;
   }
+}
+
+
+// =============================================================================
+// FRESHNESS PROBE - used by read-before-write (return triggers + background poll)
+// =============================================================================
+
+/**
+ * Fetch the current server state needed to decide whether this device is behind.
+ * Returns the project metadata document (with its revision + workspaceIds) and,
+ * if a workspaceId is given, that workspace document (with its revision + data).
+ *
+ * The caller compares these revisions against its local baseRev (getSyncState)
+ * to decide whether to silently adopt the cloud copy (clean docs) or route to
+ * the conflict flow (dirty docs).
+ *
+ * @param {string} projectId
+ * @param {string} [workspaceId]
+ * @returns {Promise<{ metaRev: number|null, metaData: object|null, wsRev: number|null, wsData: object|null }>}
+ */
+export async function fetchServerFreshness(projectId, workspaceId) {
+  const out = { metaRev: null, metaData: null, wsRev: null, wsData: null };
+  if (!isFirebaseConfigured() || !db || !projectId) return out;
+  try {
+    const meta = await loadProjectFromFirestore(projectId);
+    if (meta) { out.metaData = meta; out.metaRev = meta.revision || 0; }
+    if (workspaceId) {
+      const ws = await loadWorkspaceFromFirestore(projectId, workspaceId);
+      if (ws) { out.wsData = ws; out.wsRev = ws.revision || 0; }
+    }
+  } catch (error) {
+    console.warn('[PersistenceService] fetchServerFreshness failed:', error.message);
+  }
+  return out;
 }
