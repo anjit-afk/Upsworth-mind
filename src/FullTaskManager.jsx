@@ -24,6 +24,7 @@ import {
   Check,
 } from 'lucide-react';
 import { GROUP_COLORS } from './taskConstants';
+import { PanelResizeHandle, PanelWidthPresets } from './PanelResize';
 
 const STATUS_OPTIONS = [
   { value: 'todo', label: 'Todo', icon: Circle, color: 'text-slate-400' },
@@ -74,6 +75,8 @@ export default function FullTaskManager({
   onReorderGroup,
   mode = 'fullscreen',
   onToggleFullscreen,
+  panelWidthPct = 50,
+  onSetPanelWidth,
   isPreviewMode = false,
 }) {
   const isPanel = mode === 'panel';
@@ -338,7 +341,13 @@ export default function FullTaskManager({
   };
 
   return (
-    <div className={isPanel ? 'relative w-1/2 bg-white border-l border-slate-200 flex flex-col overflow-hidden shrink-0 h-full' : 'fixed inset-0 z-50 bg-white flex flex-col'}>
+    <div
+      className={isPanel ? 'relative bg-white border-l border-slate-200 flex flex-col overflow-hidden shrink-0 h-full' : 'fixed inset-0 z-50 bg-white flex flex-col'}
+      style={isPanel ? { width: `${panelWidthPct}%`, minWidth: 360 } : undefined}
+    >
+      {/* Resize handle (drag left edge) - panel mode only */}
+      {isPanel && onSetPanelWidth && <PanelResizeHandle onChange={onSetPanelWidth} />}
+
       {/* Toolbar - compact single-row layout */}
       <div className="flex items-center gap-2 px-3 py-1.5 border-b border-slate-200 bg-slate-50 shrink-0">
         {/* Toggle Fullscreen */}
@@ -350,6 +359,11 @@ export default function FullTaskManager({
           >
             {mode === 'fullscreen' ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
           </button>
+        )}
+
+        {/* Panel width presets (panel mode only) */}
+        {isPanel && onSetPanelWidth && (
+          <PanelWidthPresets widthPct={panelWidthPct} onChange={onSetPanelWidth} className="shrink-0" />
         )}
 
         {/* Search */}

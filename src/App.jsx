@@ -15,6 +15,7 @@ import PinPanel, { PIN_ICONS } from './PinPanel';
 import ReminderPanel from './ReminderPanel';
 import FullTaskManager from './FullTaskManager';
 import { GROUP_COLORS } from './taskConstants';
+import { clampPanelPct, DEFAULT_PANEL_PCT } from './PanelResize';
 import MarkdownRenderer from './MarkdownRenderer';
 import CardEditorPanel from './CardEditorPanel';
 import { isFirebaseConfigured } from './firebase';
@@ -613,6 +614,19 @@ export default function WorkflowApp() {
   // --- Pin Groups State ---
   const [pinGroups, setPinGroups] = useState([]);
   const [taskPanelMode, setTaskPanelMode] = useState('closed'); // 'closed' | 'panel' | 'fullscreen'
+
+  // --- Global side-panel width (shared by Pin & Task panels), as % of display ---
+  const [panelWidthPct, setPanelWidthPct] = useState(() => {
+    try {
+      const saved = parseFloat(localStorage.getItem('tf-panel-width-pct'));
+      return clampPanelPct(saved);
+    } catch {
+      return DEFAULT_PANEL_PCT;
+    }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('tf-panel-width-pct', String(panelWidthPct)); } catch { /* ignore */ }
+  }, [panelWidthPct]);
   const [isSelectingTaskLocation, setIsSelectingTaskLocation] = useState(false);
   const [selectingLocationForTaskId, setSelectingLocationForTaskId] = useState(null);
 
@@ -8268,6 +8282,8 @@ export default function WorkflowApp() {
             tasks={tasks}
             pinGroups={pinGroups}
             onUpdatePinGroups={setPinGroups}
+            panelWidthPct={panelWidthPct}
+            onSetPanelWidth={setPanelWidthPct}
             isPreviewMode={isPreviewMode}
           />
         )}
@@ -8342,6 +8358,8 @@ export default function WorkflowApp() {
             onReorderGroup={reorderTaskGroup}
             mode={taskPanelMode}
             onToggleFullscreen={() => setTaskPanelMode(prev => prev === 'fullscreen' ? 'panel' : 'fullscreen')}
+            panelWidthPct={panelWidthPct}
+            onSetPanelWidth={setPanelWidthPct}
             isPreviewMode={isPreviewMode}
           />
         )}
