@@ -194,6 +194,12 @@ export function markDirty(path, content) {
   saveSyncStateMap(map);
 }
 
+/** Timestamp (ms) of the most recent confirmed successful cloud write. */
+let _lastCloudSyncAt = 0;
+
+/** Get the timestamp of the last confirmed successful cloud write (0 if none). */
+export function getLastCloudSyncAt() { return _lastCloudSyncAt; }
+
 /** After a confirmed successful upload: advance baseRev, clear dirty, record synced hash. */
 export function confirmSynced(path, newServerRev, content) {
   const map = loadSyncStateMap();
@@ -204,6 +210,20 @@ export function confirmSynced(path, newServerRev, content) {
     syncedHash: content ? computeContentHash(content) : prev.syncedHash
   };
   saveSyncStateMap(map);
+  _lastCloudSyncAt = Date.now();
+}
+
+/**
+ * Whether ANY document belonging to a project currently has un-uploaded local
+ * edits (dirty). Used by the trust UI to show an "unsaved changes" state.
+ * @param {string} projectId
+ * @returns {boolean}
+ */
+export function hasDirtyDocs(projectId) {
+  if (!projectId) return false;
+  const map = loadSyncStateMap();
+  const prefix = projectId + '/';
+  return Object.keys(map).some(k => k.startsWith(prefix) && map[k] && map[k].dirty);
 }
 
 /** True if this device has un-uploaded edits for the given path. */

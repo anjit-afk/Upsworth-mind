@@ -74,7 +74,9 @@ import {
   computeContentHash,
   getDeviceLabel,
   deviceNeedsNaming,
-  setDeviceName
+  setDeviceName,
+  getLastCloudSyncAt,
+  hasDirtyDocs
 } from './persistenceService';
 
 // --- Premium Color Themes (10 colors) ---
@@ -527,6 +529,12 @@ export default function WorkflowApp() {
   const metaAutosaveFirstRunRef = useRef(true);
   // A human-readable data-freshness note shown after a return-check reload.
   const [freshnessToast, setFreshnessToast] = useState(null);
+  // --- Phase 2 trust UI state ---
+  const [isOnline, setIsOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
+  const [nowTick, setNowTick] = useState(0); // ticks periodically to refresh relative times
+  const [showSyncPopover, setShowSyncPopover] = useState(false);
+  const [deviceNameLabel, setDeviceNameLabel] = useState(getDeviceLabel());
+  const [renamingDevice, setRenamingDevice] = useState(false);
 
   // --- History (Undo/Redo) States ---
   const pastRef = useRef([]);
@@ -1274,7 +1282,8 @@ export default function WorkflowApp() {
       id: wsId, name: serverData.name || 'Workspace',
       nodes: serverData.nodes || [], edges: serverData.edges || [],
       groups: serverData.groups || [], pins: serverData.pins || [],
-      images: serverData.images || [], lastModified: serverData.lastModified || Date.now()
+      images: serverData.images || [], lastModified: serverData.lastModified || Date.now(),
+      lastEditedByDevice: serverData.lastEditedByDevice || null
     };
     saveWorkspaceToLocal(projectId, wsId, body);
     seedSyncState(wsPath(projectId, wsId), serverData.revision || 0, {
@@ -1490,6 +1499,24 @@ export default function WorkflowApp() {
     const t = setTimeout(() => setFreshnessToast(null), 6000);
     return () => clearTimeout(t);
   }, [freshnessToast]);
+
+  // --- Phase 2: online/offline tracking for the status chip ---
+  useEffect(() => {
+    const goOnline = () => setIsOnline(true);
+    const goOffline = () => setIsOnline(false);
+    window.addEventListener('online', goOnline);
+    window.addEventListener('offline', goOffline);
+    return () => {
+      window.removeEventListener('online', goOnline);
+      window.removeEventListener('offline', goOffline);
+    };
+  }, []);
+
+  // --- Phase 2: periodic tick so "saved N min ago" stays fresh without edits ---
+  useEffect(() => {
+    const id = setInterval(() => setNowTick(t => (t + 1) % 100000), 15000);
+    return () => clearInterval(id);
+  }, []);
 
   // --- Retry Queue: process on init and on 'online' event ---
   useEffect(() => {
@@ -1725,7 +1752,8 @@ export default function WorkflowApp() {
         groups: ws.groups || [],
         pins: ws.pins || [],
         images: sanitizeWorkspaceImages(ws.images),
-        lastModified: Date.now()
+        lastModified: Date.now(),
+        lastEditedByDevice: getDeviceLabel()
       };
       saveWorkspaceToLocal(activeProjectId, ws.id, wsData);
       // Mark this workspace dirty so the transactional writer knows we have
@@ -3908,6 +3936,19 @@ export default function WorkflowApp() {
     if (days < 7) return `Modified ${days}d ago`;
     const date = new Date(timestamp);
     return `Modified ${date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`;
+  };
+
+  // Compact relative-time formatter for the sync chip/popover ("2m ago").
+  const formatAgo = (ts) => {
+    if (!ts) return '';
+    const diff = Date.now() - ts;
+    const m = Math.floor(diff / 60000);
+    const h = Math.floor(diff / 3600000);
+    const d = Math.floor(diff / 86400000);
+    if (diff < 45000) return 'just now';
+    if (m < 60) return `${m}m ago`;
+    if (h < 24) return `${h}h ago`;
+    return `${d}d ago`;
   };
 
   const deleteProject = async (targetId) => {
@@ -6469,49 +6510,132 @@ export default function WorkflowApp() {
         </div>
 
         <div className="relative flex items-center gap-0.5 sm:gap-1 shrink-0">
-          {/* Firebase Sync Status Indicator */}
-          <div
-            className={`p-1.5 rounded-lg shrink-0 ${(syncStatus === 'error' || syncStatus === 'local-only' || syncStatus === 'version-mismatch') ? 'cursor-pointer hover:bg-red-50' : ''}`}
-            title={
-              syncStatus === 'synced' ? 'All changes saved to cloud - your data is backed up' :
-              syncStatus === 'syncing' ? 'Saving your changes to the cloud...' :
-              syncStatus === 'error' ? 'Could not save to cloud - click here to try again' :
-              syncStatus === 'local-only' ? 'Cloud load failed - saving locally only. Click to retry sync.' :
-              syncStatus === 'version-mismatch' ? 'Cloud data uses a newer schema version. Please update your app to sync.' :
-              'Cloud sync is not active - your data is saved locally on this device'
+          {/* --- Trust status chip (Phase 2) --- */}
+          {(() => {
+            // nowTick keeps relative times fresh; referenced so re-renders recompute.
+            void nowTick;
+            const lastSyncAt = getLastCloudSyncAt();
+            const unsaved = isFirebaseConfigured() && hasDirtyDocs(activeProjectId);
+            let chip;
+            if (!isFirebaseConfigured()) {
+              chip = { tone: 'slate', icon: 'off', text: 'Local only', title: 'Cloud sync is not configured - your data is saved on this device.' };
+            } else if (!isOnline) {
+              chip = { tone: 'amber', icon: 'off', text: 'Offline', title: 'No internet - changes are saved on this device and will sync when back online.' };
+            } else if (syncStatus === 'syncing') {
+              chip = { tone: 'blue', icon: 'spin', text: 'Syncing…', title: 'Saving your changes to the cloud…' };
+            } else if (syncStatus === 'error') {
+              chip = { tone: 'red', icon: 'off', text: 'Sync failed', title: 'Could not save to the cloud. Open for options.' };
+            } else if (syncStatus === 'local-only') {
+              chip = { tone: 'amber', icon: 'warn', text: 'Cloud unavailable', title: 'Cloud load failed - saving locally. Open to retry.' };
+            } else if (syncStatus === 'version-mismatch') {
+              chip = { tone: 'orange', icon: 'warn', text: 'Update app', title: 'Cloud data uses a newer app version. Please update to sync.' };
+            } else if (unsaved) {
+              chip = { tone: 'blue', icon: 'dot', text: 'Unsaved changes', title: 'You have local changes that are about to be uploaded.' };
+            } else {
+              chip = { tone: 'green', icon: 'cloud', text: lastSyncAt ? `Saved · ${formatAgo(lastSyncAt)}` : 'Saved', title: 'All changes are saved to the cloud.' };
             }
-            onClick={() => {
-              if ((syncStatus === 'error' || syncStatus === 'local-only') && isFirebaseConfigured()) {
-                setSyncStatus('syncing');
-                // Sync current project state to Firestore
-                const projMeta = loadProjectMeta(activeProjectId);
-                if (projMeta) {
-                  saveProjectToFirestore(activeProjectId, projMeta).catch(() => {});
-                }
-                for (const ws of workspaces) {
-                  saveWorkspaceToFirestore(activeProjectId, ws.id, { id: ws.id, name: ws.name || 'Workspace', nodes: ws.nodes || [], edges: ws.edges || [], groups: ws.groups || [], pins: ws.pins || [], images: ws.images || [], lastModified: Date.now() }).catch(() => {});
-                }
-                saveTasksToFirestore(activeProjectId, { tasks, taskGroups }).catch(() => {});
-                saveUserMeta({ activeProjectId, defaultProjectId })
-                  .then((success) => {
-                    if (success) {
-                      firestoreLoadSucceededRef.current = true;
-                      setSyncStatus('synced');
-                    } else {
-                      setSyncStatus('error');
-                    }
-                  })
-                  .catch(() => setSyncStatus('error'));
-              }
-            }}
-          >
-            {syncStatus === 'synced' && <Cloud className="w-4 h-4 text-green-500" />}
-            {syncStatus === 'syncing' && <Loader className="w-4 h-4 text-blue-500 animate-spin" />}
-            {syncStatus === 'error' && <CloudOff className="w-4 h-4 text-red-400" />}
-            {syncStatus === 'local-only' && <AlertTriangle className="w-4 h-4 text-amber-500" />}
-            {syncStatus === 'version-mismatch' && <AlertTriangle className="w-4 h-4 text-orange-500" />}
-            {syncStatus === 'offline' && <CloudOff className="w-4 h-4 text-slate-300" />}
-          </div>
+            const toneClasses = {
+              green: 'text-green-600 bg-green-50 hover:bg-green-100 border-green-200',
+              blue: 'text-blue-600 bg-blue-50 hover:bg-blue-100 border-blue-200',
+              amber: 'text-amber-600 bg-amber-50 hover:bg-amber-100 border-amber-200',
+              orange: 'text-orange-600 bg-orange-50 hover:bg-orange-100 border-orange-200',
+              red: 'text-red-600 bg-red-50 hover:bg-red-100 border-red-200',
+              slate: 'text-slate-500 bg-slate-50 hover:bg-slate-100 border-slate-200'
+            }[chip.tone];
+            const activeWsLocal = loadWorkspaceFromLocal(activeProjectId, activeTab);
+            const activeEditor = (activeWsLocal && activeWsLocal.lastEditedByDevice) || null;
+            return (
+              <div className="relative shrink-0">
+                <button
+                  onClick={() => setShowSyncPopover(v => !v)}
+                  title={chip.title}
+                  className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border text-xs font-semibold transition-colors ${toneClasses}`}
+                >
+                  {chip.icon === 'cloud' && <Cloud className="w-3.5 h-3.5" />}
+                  {chip.icon === 'spin' && <Loader className="w-3.5 h-3.5 animate-spin" />}
+                  {chip.icon === 'off' && <CloudOff className="w-3.5 h-3.5" />}
+                  {chip.icon === 'warn' && <AlertTriangle className="w-3.5 h-3.5" />}
+                  {chip.icon === 'dot' && <span className="w-2 h-2 rounded-full bg-blue-500 inline-block" />}
+                  <span className="hidden sm:inline whitespace-nowrap">{chip.text}</span>
+                </button>
+                {showSyncPopover && (
+                  <>
+                    <div className="fixed inset-0 z-[199]" onClick={() => { setShowSyncPopover(false); setRenamingDevice(false); }} />
+                    <div className="absolute top-full right-0 mt-2 w-72 bg-white rounded-xl shadow-xl border border-slate-200 p-4 z-[200] max-w-[calc(100vw-1rem)]">
+                      <h3 className="text-sm font-bold text-slate-800 mb-3">Data & sync</h3>
+                      <div className="space-y-2.5 text-xs">
+                        {/* Cloud status */}
+                        <div className="flex items-start gap-2">
+                          <Cloud className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                          <div className="flex-1">
+                            <div className="font-semibold text-slate-700">Cloud</div>
+                            <div className="text-slate-500">
+                              {!isFirebaseConfigured() ? 'Not configured (device-only)' :
+                               !isOnline ? 'Offline - will sync when back online' :
+                               lastSyncAt ? `Last synced ${formatAgo(lastSyncAt)}` : 'Not synced yet'}
+                            </div>
+                          </div>
+                        </div>
+                        {/* This device's unsaved state */}
+                        <div className="flex items-start gap-2">
+                          {unsaved ? <span className="w-2 h-2 rounded-full bg-blue-500 inline-block mt-1.5 shrink-0" /> : <Check className="w-4 h-4 text-green-500 shrink-0 mt-0.5" />}
+                          <div className="flex-1">
+                            <div className="font-semibold text-slate-700">This device</div>
+                            <div className="text-slate-500">{unsaved ? 'Has changes not yet uploaded' : 'All changes saved to the cloud'}</div>
+                          </div>
+                        </div>
+                        {/* Active canvas provenance */}
+                        <div className="flex items-start gap-2">
+                          <Network className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                          <div className="flex-1">
+                            <div className="font-semibold text-slate-700">This canvas</div>
+                            <div className="text-slate-500">{activeEditor ? `Last edited on "${activeEditor}"` : 'Last editor unknown'}</div>
+                          </div>
+                        </div>
+                        {/* Device name + rename */}
+                        <div className="flex items-start gap-2">
+                          <MonitorSpeaker className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                          <div className="flex-1">
+                            <div className="font-semibold text-slate-700">Device name</div>
+                            {renamingDevice ? (
+                              <div className="flex gap-1.5 mt-1">
+                                <input
+                                  id="cm-device-rename"
+                                  type="text"
+                                  defaultValue={deviceNameLabel}
+                                  autoFocus
+                                  className="flex-1 px-2 py-1 border border-slate-200 rounded text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                                  onKeyDown={(e) => { if (e.key === 'Enter' && e.target.value.trim()) { setDeviceName(e.target.value.trim()); setDeviceNameLabel(e.target.value.trim()); setRenamingDevice(false); } }}
+                                />
+                                <button onClick={() => { const el = document.getElementById('cm-device-rename'); const v = el && el.value.trim(); if (v) { setDeviceName(v); setDeviceNameLabel(v); } setRenamingDevice(false); }} className="px-2 py-1 text-xs font-semibold bg-indigo-600 text-white rounded hover:bg-indigo-700">Save</button>
+                              </div>
+                            ) : (
+                              <div className="text-slate-500">"{deviceNameLabel}" <button onClick={() => setRenamingDevice(true)} className="text-indigo-600 hover:underline ml-1">change</button></div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      {isFirebaseConfigured() && (
+                        <button
+                          onClick={async () => {
+                            setSyncStatus('syncing');
+                            try {
+                              firestoreLoadSucceededRef.current = true;
+                              const ok = await manualServerSync(activeProjectId);
+                              setSyncStatus(ok ? 'synced' : 'error');
+                            } catch { setSyncStatus('error'); }
+                          }}
+                          className="mt-3 w-full flex items-center justify-center gap-1.5 py-2 text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg transition-colors"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" /> Sync now
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })()}
 
           <div className="w-px h-5 sm:h-6 bg-slate-200 mx-0.5 sm:mx-1"></div>
 
