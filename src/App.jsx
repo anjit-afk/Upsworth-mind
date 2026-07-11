@@ -1387,6 +1387,29 @@ export default function WorkflowApp() {
     }
   }, [adoptServerWorkspace, reloadProjectWorkspaceList]);
 
+  // Actively PUSH any un-uploaded edits now, instead of waiting for the debounced
+  // timer (which browsers throttle heavily when the tab is backgrounded/unfocused).
+  // Called on return-to-tab / focus / reconnect and on the heartbeat safety net.
+  const pushDirtyNow = useCallback(async () => {
+    if (!isFirebaseConfigured() || !firestoreLoadSucceededRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const projectId = activeProjectIdRef.current;
+    if (!projectId || !hasDirtyDocs(projectId)) return;
+    try {
+      setSyncStatus('syncing');
+      // Fire any pending (possibly throttled) debounced upload immediately.
+      await flushPendingServerSaves();
+      // If a pending callback was lost (e.g. cancelled) but edits remain, force a
+      // full manual sync so nothing stays stuck as "unsaved".
+      if (hasDirtyDocs(projectId)) {
+        const ok = await manualServerSync(projectId);
+        setSyncStatus(ok ? 'synced' : 'error');
+      } else {
+        setSyncStatus('synced');
+      }
+    } catch { setSyncStatus('error'); }
+  }, []);
+
   // Register the conflict handler so transactional writes can surface conflicts.
   useEffect(() => {
     registerConflictHandler((info) => {
@@ -1419,9 +1442,11 @@ export default function WorkflowApp() {
     const activityEvents = ['pointerdown', 'keydown', 'wheel', 'touchstart'];
     activityEvents.forEach(ev => window.addEventListener(ev, recordActivity, { passive: true }));
 
-    const onVisible = () => { if (document.visibilityState === 'visible') runFreshnessCheck('return'); };
-    const onFocus = () => runFreshnessCheck('focus');
-    const onOnline = () => runFreshnessCheck('online');
+    // On return/focus/reconnect: push our pending edits (don't wait for the
+    // throttled timer) AND pull any newer server data.
+    const onVisible = () => { if (document.visibilityState === 'visible') { pushDirtyNow(); runFreshnessCheck('return'); } };
+    const onFocus = () => { pushDirtyNow(); runFreshnessCheck('focus'); };
+    const onOnline = () => { pushDirtyNow(); runFreshnessCheck('online'); };
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onFocus);
     window.addEventListener('online', onOnline);
@@ -1436,6 +1461,7 @@ export default function WorkflowApp() {
       heartbeatRef.current = now;
       // A gap far larger than the heartbeat means the device was asleep/suspended.
       if (gap > HEARTBEAT_MS * 3) {
+        pushDirtyNow();
         runFreshnessCheck('wake');
         lastPoll = now;
         return;
@@ -1444,6 +1470,9 @@ export default function WorkflowApp() {
         lastPoll = now;
         runFreshnessCheck('poll');
       }
+      // Safety net: if edits are still un-uploaded (e.g. the debounce timer was
+      // throttled), push them on the next heartbeat while the tab is visible.
+      if (document.visibilityState === 'visible') pushDirtyNow();
     }, HEARTBEAT_MS);
 
     return () => {
@@ -1453,7 +1482,7 @@ export default function WorkflowApp() {
       window.removeEventListener('online', onOnline);
       clearInterval(interval);
     };
-  }, [initialized, runFreshnessCheck]);
+  }, [initialized, runFreshnessCheck, pushDirtyNow]);
 
   // Save a losing copy so a conflict resolution can NEVER lose data. Phase 3
   // will surface these in a history UI; for now they live in localStorage.
